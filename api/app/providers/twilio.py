@@ -216,3 +216,63 @@ def send_text(to_e164: str, body: str, sender: str = "BOT") -> str:
             # Se for uma mensagem subsequente, apenas loga o erro mas continua
     
     return first_sid or ""
+
+
+def send_media(to_e164: str, media_url: str, media_type: str = "image", sender: str = "BOT") -> str:
+    """
+    Envia mídia (imagem, PDF, etc) pelo WhatsApp via Twilio.
+    
+    Args:
+        to_e164: Número do destinatário (formato E.164)
+        media_url: URL pública da mídia para enviar
+        media_type: "image" ou "document"
+        sender: "BOT" ou "HUMANO" (apenas para log)
+    
+    Returns:
+        SID da mensagem enviada
+    """
+    if not ACCOUNT_SID or not AUTH_TOKEN or not FROM:
+        raise RuntimeError(
+            "❌ TWILIO envs faltando (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_WHATSAPP_FROM)"
+        )
+
+    to = _fmt_whatsapp(to_e164)
+    from_ = FROM if FROM.startswith("whatsapp:") else f"whatsapp:{FROM}"
+
+    try:
+        # Para documentos (PDFs), o Twilio WhatsApp pode ter limitações
+        # Vamos tentar enviar como document primeiro, se falhar, tenta como image
+        if media_type == "image":
+            msg = _client.messages.create(
+                to=to,
+                from_=from_,
+                media_url=[media_url]
+            )
+        else:  # document (PDF)
+            # Twilio WhatsApp pode não aceitar PDFs diretamente
+            # Vamos tentar enviar como document, mas pode precisar de tratamento especial
+            try:
+                msg = _client.messages.create(
+                    to=to,
+                    from_=from_,
+                    media_url=[media_url]
+                )
+            except Exception as pdf_error:
+                # Se falhar, tenta verificar se é problema de URL ou tipo de arquivo
+                error_str = str(pdf_error)
+                if "Invalid media URL" in error_str or "400" in error_str:
+                    # Pode ser que o Twilio não aceite PDFs ou a URL não esteja acessível
+                    print(f"\033[93m[TWILIO] Aviso: PDF pode não ser suportado ou URL inválida: {media_url}\033[0m")
+                    print(f"\033[93m[TWILIO] Erro detalhado: {error_str}\033[0m")
+                raise
+        
+        if sender.upper() == "BOT":
+            print(f"\033[94m[TWILIO][BOT] → {to} | Mídia {media_type} | SID={msg.sid} | URL={media_url[:50]}...\033[0m")
+        else:
+            print(f"\033[92m[TWILIO][HUMANO] → {to} | Mídia {media_type} | SID={msg.sid} | URL={media_url[:50]}...\033[0m")
+        
+        return msg.sid
+    except Exception as e:
+        print(f"\033[91m[TWILIO] Erro ao enviar mídia ({media_type}): {str(e)}\033[0m")
+        print(f"\033[91m[TWILIO] URL tentada: {media_url}\033[0m")
+        raise

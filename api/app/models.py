@@ -53,6 +53,12 @@ class Message(Base):
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, server_default=func.now())
     is_human = Column(Boolean, default=False, nullable=False)  # Para mensagens enviadas por humanos
+    
+    # Campos de mídia (opcionais)
+    media_url = Column(Text, nullable=True)  # URL da mídia original
+    media_type = Column(String(32), nullable=True)  # "audio", "image", "document"
+    media_filename = Column(String(255), nullable=True)  # Nome do arquivo
+    media_mime_type = Column(String(128), nullable=True)  # Tipo MIME
 
     thread = relationship("Thread", back_populates="messages")
 

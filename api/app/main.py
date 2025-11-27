@@ -17,7 +17,7 @@ from fastapi import (
     Header,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.exception_handlers import http_exception_handler
 from starlette.status import HTTP_401_UNAUTHORIZED
 
@@ -966,6 +966,10 @@ def get_messages(
             role=m.role,
             content=m.content,
             created_at=m.created_at,
+            media_url=m.media_url,
+            media_type=m.media_type,
+            media_filename=m.media_filename,
+            media_mime_type=m.media_mime_type,
         )
         for m in msgs
     ]
@@ -1005,6 +1009,10 @@ async def send_message(
             role=m_user.role,
             content=m_user.content,
             created_at=m_user.created_at,
+            media_url=m_user.media_url,
+            media_type=m_user.media_type,
+            media_filename=m_user.media_filename,
+            media_mime_type=m_user.media_mime_type,
         )
 
     hist = [
@@ -1025,6 +1033,10 @@ async def send_message(
             role=m_user.role,
             content=m_user.content,
             created_at=m_user.created_at,
+            media_url=m_user.media_url,
+            media_type=m_user.media_type,
+            media_filename=m_user.media_filename,
+            media_mime_type=m_user.media_mime_type,
         )
 
     m_assist = Message(thread_id=thread_id, role="assistant", content=reply)
@@ -1050,6 +1062,10 @@ async def send_message(
         role=m_assist.role,
         content=m_assist.content,
         created_at=m_assist.created_at,
+        media_url=m_assist.media_url,
+        media_type=m_assist.media_type,
+        media_filename=m_assist.media_filename,
+        media_mime_type=m_assist.media_mime_type,
     )
 
 # -----------------------------
@@ -1248,6 +1264,128 @@ def _normalize_phone(phone: str) -> str:
         normalized = "+" + normalized
     return normalized
 
+@app.get("/resources/{filename:path}")
+async def serve_resource(filename: str):
+    """
+    Serve arquivos da pasta de recursos (catálogos, imagens, etc).
+    Permite que a IA envie catálogos e imagens aos clientes.
+    """
+    import os
+    from pathlib import Path
+    
+    # Caminho seguro para a pasta de recursos
+    resources_dir = Path(__file__).parent / "resources" / "catalogos"
+    file_path = resources_dir / filename
+    
+    # Segurança: garante que o arquivo está dentro da pasta de recursos
+    try:
+        file_path.resolve().relative_to(resources_dir.resolve())
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Acesso negado")
+    
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado")
+    
+    # Determina o tipo MIME
+    mime_type = "application/octet-stream"
+    if filename.lower().endswith((".jpg", ".jpeg")):
+        mime_type = "image/jpeg"
+    elif filename.lower().endswith(".png"):
+        mime_type = "image/png"
+    elif filename.lower().endswith(".pdf"):
+        mime_type = "application/pdf"
+    elif filename.lower().endswith(".gif"):
+        mime_type = "image/gif"
+    elif filename.lower().endswith(".webp"):
+        mime_type = "image/webp"
+    
+    # Lê o arquivo
+    with open(file_path, "rb") as f:
+        content = f.read()
+    
+    return Response(
+        content=content,
+        media_type=mime_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Cache-Control": "public, max-age=3600",
+            "Access-Control-Allow-Origin": "*",
+        }
+    )
+
+@app.options("/resources/{filename:path}")
+async def serve_resource_options(filename: str):
+    """Handle CORS preflight requests for resources"""
+    return Response(
+        content="",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "*",
+        }
+    )
+
+@app.options("/media/proxy")
+async def proxy_media_options():
+    """Handle CORS preflight requests"""
+    return Response(
+        content="",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "*",
+        }
+    )
+
+@app.get("/media/proxy")
+async def proxy_media(
+    url: str = Query(..., description="URL da mídia para fazer proxy"),
+    mime_type: Optional[str] = Query(None, description="Tipo MIME da mídia (opcional)"),
+    # Removido autenticação obrigatória para permitir que elementos HTML nativos (<img>, <audio>) acessem
+    # A segurança é garantida pela autenticação do Twilio nas URLs originais
+):
+    """
+    Endpoint para fazer proxy de mídia do Twilio.
+    Permite que o frontend acesse mídia sem expor credenciais.
+    Não requer autenticação para permitir que elementos HTML nativos funcionem.
+    """
+    from urllib.parse import unquote
+    
+    try:
+        # Decodifica a URL
+        media_url = unquote(url)
+        
+        # Baixa a mídia com autenticação do Twilio
+        from .services import media_processor
+        media_bytes = await media_processor.download_media(media_url)
+        
+        # Usa o tipo MIME fornecido ou tenta determinar pela URL
+        content_type = mime_type or "application/octet-stream"
+        if not mime_type:
+            if "audio" in media_url.lower() or media_url.endswith(".ogg") or media_url.endswith(".mp3"):
+                content_type = "audio/ogg"
+            elif "image" in media_url.lower() or any(media_url.endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".gif", ".webp"]):
+                content_type = "image/jpeg"
+            elif media_url.endswith(".pdf"):
+                content_type = "application/pdf"
+        
+        # Headers CORS para permitir acesso de elementos HTML nativos
+        headers = {
+            "Content-Disposition": f'inline; filename="media"',
+            "Cache-Control": "public, max-age=3600",
+            "Access-Control-Allow-Origin": "*",  # Permite acesso de qualquer origem para mídia
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "*",
+        }
+        
+        return Response(
+            content=media_bytes,
+            media_type=content_type,
+            headers=headers
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Erro ao fazer proxy da mídia: {str(e)}")
+
 @app.post("/webhooks/twilio")
 async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
     import logging
@@ -1426,6 +1564,11 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
 
     # Processa mídia se houver
     media_context = ""
+    first_media_url = None
+    first_media_type = None
+    first_media_filename = None
+    first_media_mime_type = None
+    
     if has_media:
         # Envia resposta imediata "Estou processando..."
         processing_msg = "📎 Recebi sua mídia. Estou analisando, um minuto..."
@@ -1441,9 +1584,16 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
         for i in range(num_media):
             media_url = form.get(f"MediaUrl{i}")
             content_type = form.get(f"MediaContentType{i}")
+            filename = form.get(f"MediaFilename{i}")
             
             if not media_url:
                 continue
+            
+            # Armazena dados da primeira mídia para salvar na mensagem
+            if i == 0:
+                first_media_url = media_url
+                first_media_filename = filename
+                first_media_mime_type = content_type
             
             logger.info(f"[WEBHOOK-TWILIO] Processing media {i+1}/{num_media}: {content_type}")
             
@@ -1455,11 +1605,15 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
             else:
                 media_type = "document"
             
+            # Armazena tipo da primeira mídia
+            if i == 0:
+                first_media_type = media_type
+            
             # Processa mídia
             result = await media_processor.process_media(
                 media_url=media_url,
                 media_type=media_type,
-                filename=form.get(f"MediaFilename{i}"),
+                filename=filename,
                 mime_type=content_type
             )
             
@@ -1484,7 +1638,16 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
         if not body:
             full_content = media_context.strip()
     
-    m_user = Message(thread_id=t.id, role="user", content=full_content)
+    # Cria mensagem com dados de mídia se houver
+    m_user = Message(
+        thread_id=t.id,
+        role="user",
+        content=full_content,
+        media_url=first_media_url,
+        media_type=first_media_type,
+        media_filename=first_media_filename,
+        media_mime_type=first_media_mime_type
+    )
     db.add(m_user)
     db.commit()
     db.refresh(m_user)
@@ -1508,6 +1671,72 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
     try:
         reply = await run_llm(full_content, thread_history=hist, takeover=False)
         logger.info(f"[WEBHOOK-TWILIO] LLM reply generated: {reply[:100]}...")
+        
+        # Detecta se a IA quer enviar um catálogo
+        import re
+        catalog_pattern = r'\[ENVIAR_CATALOGO:(\w+)\]'
+        catalog_matches = re.findall(catalog_pattern, reply)
+        
+        # Remove o marcador da resposta
+        reply = re.sub(catalog_pattern, '', reply).strip()
+        
+        # Envia catálogos se detectados
+        if catalog_matches:
+            public_url = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000")
+            for catalog_name in catalog_matches:
+                try:
+                    # Mapeamento de nomes de catálogos para arquivos reais
+                    catalog_files = {
+                        "agendas_femininas": {
+                            "pdf": "Catalogo agendas femininas.pdf",
+                            "image": "modelos-de-pagina.jpeg"
+                        }
+                    }
+                    
+                    if catalog_name in catalog_files:
+                        files = catalog_files[catalog_name]
+                        
+                        # Envia PDF primeiro (pode falhar se muito grande ou Twilio não aceitar)
+                        pdf_sent = False
+                        if "pdf" in files:
+                            from urllib.parse import quote
+                            pdf_filename = files['pdf']
+                            pdf_url = f"{public_url}/resources/{quote(pdf_filename)}"
+                            logger.info(f"[WEBHOOK-TWILIO] Tentando enviar PDF: {pdf_url}")
+                            try:
+                                await asyncio.to_thread(twilio_provider.send_media, from_, pdf_url, "document", "BOT")
+                                logger.info(f"[WEBHOOK-TWILIO] ✅ Enviado catálogo PDF: {pdf_filename}")
+                                pdf_sent = True
+                                await asyncio.sleep(2)  # Delay maior entre envios
+                            except Exception as e:
+                                error_msg = str(e)
+                                logger.error(f"[WEBHOOK-TWILIO] ❌ Erro ao enviar PDF: {error_msg}", exc_info=True)
+                                # Se falhar, envia mensagem informando que o PDF está disponível
+                                # O PDF pode ser muito grande (42MB) e o Twilio pode não aceitar
+                                try:
+                                    pdf_info_msg = f"📄 O catálogo completo em PDF está disponível no link:\n{pdf_url}\n\nVocê pode baixar e visualizar pelo link acima! 📱✨"
+                                    await asyncio.to_thread(twilio_provider.send_text, from_, pdf_info_msg, "BOT")
+                                    logger.info(f"[WEBHOOK-TWILIO] ✅ Enviada mensagem com link do PDF (fallback)")
+                                    await asyncio.sleep(1)
+                                except Exception as link_error:
+                                    logger.error(f"[WEBHOOK-TWILIO] Erro ao enviar link do PDF: {str(link_error)}")
+                        
+                        # Envia imagem também
+                        if "image" in files:
+                            from urllib.parse import quote
+                            img_filename = files['image']
+                            img_url = f"{public_url}/resources/{quote(img_filename)}"
+                            logger.info(f"[WEBHOOK-TWILIO] Tentando enviar imagem: {img_url}")
+                            try:
+                                await asyncio.to_thread(twilio_provider.send_media, from_, img_url, "image", "BOT")
+                                logger.info(f"[WEBHOOK-TWILIO] ✅ Enviado catálogo imagem: {img_filename}")
+                            except Exception as e:
+                                logger.error(f"[WEBHOOK-TWILIO] ❌ Erro ao enviar imagem: {str(e)}", exc_info=True)
+                    else:
+                        logger.warning(f"[WEBHOOK-TWILIO] Catálogo '{catalog_name}' não encontrado no mapeamento")
+                except Exception as e:
+                    logger.error(f"[WEBHOOK-TWILIO] Erro ao enviar catálogo {catalog_name}: {str(e)}")
+        
     except Exception as e:
         logger.error(f"[WEBHOOK-TWILIO] Error generating LLM reply: {str(e)}", exc_info=True)
         reply = "Desculpe, ocorreu um erro ao processar sua mensagem. Por favor, tente novamente."

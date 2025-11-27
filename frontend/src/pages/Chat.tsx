@@ -13,6 +13,7 @@ import {
 import { useLeadScore, getOverrideLevel, setOverrideLevel, type LeadLevel } from "../hooks/useLeadScore";
 import { computeLeadScoreFromMessages, levelFromScore } from "../utils/leadScore";
 import type { UIMessage } from "../types/lead";
+import MediaRenderer from "../components/MediaRenderer";
 
 /** Utils */
 function clsx(...xs: Array<string | false | undefined>) {
@@ -463,6 +464,31 @@ function Bubble({ m, isMobile, thread }: { m: UIMessage; isMobile?: boolean; thr
       }
     }
   }
+
+  // Extrai transcrição/descrição do conteúdo se houver mídia
+  let displayContent = m.content;
+  let transcription: string | undefined;
+
+  if (m.media_type === "audio" && m.media_url) {
+    // Extrai transcrição do formato "[Áudio transcrito]: ..."
+    const audioMatch = m.content.match(/\[Áudio transcrito\]:\s*(.+?)(?:\n|$)/s);
+    if (audioMatch) {
+      transcription = audioMatch[1].trim();
+      // Remove a transcrição do conteúdo principal
+      displayContent = m.content.replace(/\[Áudio transcrito\]:\s*.+?(?:\n|$)/s, "").trim();
+    }
+  } else if (m.media_type === "image" && m.media_url) {
+    // Remove descrição da imagem do conteúdo principal
+    displayContent = m.content.replace(/\[Descrição da imagem\]:\s*.+?(?:\n|$)/s, "").trim();
+  } else if (m.media_type === "document" && m.media_url) {
+    // Remove conteúdo do documento do conteúdo principal
+    displayContent = m.content.replace(/\[Conteúdo do documento\]:\s*.+?(?:\n|$)/s, "").trim();
+  }
+
+  // Se o conteúdo ficou vazio após remover a transcrição/descrição, não mostra
+  if (!displayContent || displayContent.trim() === "") {
+    displayContent = "";
+  }
   
   return (
     <div
@@ -481,10 +507,27 @@ function Bubble({ m, isMobile, thread }: { m: UIMessage; isMobile?: boolean; thr
         <span className="role">{isUser ? userLabel : assistantLabel}</span>
         <span className="time">{formatTime(m.created_at || Date.now())}</span>
       </div>
-      <div className="content" style={{ 
-        fontSize: isMobile ? 14 : 14,
-        lineHeight: isMobile ? 1.4 : 1.5,
-      }}>{m.content}</div>
+      
+      {/* Renderiza mídia se houver */}
+      {m.media_url && m.media_type && (
+        <MediaRenderer
+          mediaUrl={m.media_url}
+          mediaType={m.media_type}
+          mediaFilename={m.media_filename || null}
+          mediaMimeType={m.media_mime_type || null}
+          transcription={transcription}
+          isMobile={isMobile}
+        />
+      )}
+      
+      {/* Renderiza conteúdo de texto se houver */}
+      {displayContent && (
+        <div className="content" style={{ 
+          fontSize: isMobile ? 14 : 14,
+          lineHeight: isMobile ? 1.4 : 1.5,
+          marginTop: m.media_url ? (isMobile ? 8 : 10) : 0,
+        }}>{displayContent}</div>
+      )}
     </div>
   );
 }

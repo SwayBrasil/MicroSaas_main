@@ -64,6 +64,11 @@ export type Message = {
   content: string;
   created_at?: string;
   is_human?: boolean;
+  // Campos de mídia (opcionais)
+  media_url?: string | null;
+  media_type?: "audio" | "image" | "document" | null;
+  media_filename?: string | null;
+  media_mime_type?: string | null;
 };
 
 export type LoginResponse = { token: string };

@@ -26,6 +26,11 @@ class MessageRead(BaseModel):
     role: str
     content: str
     created_at: datetime
+    # Campos de mídia (opcionais)
+    media_url: Optional[str] = None
+    media_type: Optional[str] = None  # "audio", "image", "document"
+    media_filename: Optional[str] = None
+    media_mime_type: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 
