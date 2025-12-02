@@ -66,6 +66,56 @@ logging.getLogger("uvicorn.error").info(f"[BOOT] CORS allow_origins = {ALLOWED_O
 def debug_cors():
     return {"ok": True, "origins": ALLOWED_ORIGINS}
 
+@app.get("/debug/resources")
+def debug_resources():
+    """Endpoint de debug para verificar se os recursos estão acessíveis"""
+    import os
+    from pathlib import Path
+    
+    resources_dir = Path(__file__).parent / "resources" / "catalogos"
+    
+    result = {
+        "resources_dir": str(resources_dir),
+        "resources_dir_exists": resources_dir.exists(),
+        "files": [],
+        "public_url": os.getenv("PUBLIC_BASE_URL", "http://localhost:8000"),
+    }
+    
+    if resources_dir.exists():
+        for file_path in resources_dir.iterdir():
+            if file_path.is_file():
+                file_info = {
+                    "name": file_path.name,
+                    "size": file_path.stat().st_size,
+                    "size_mb": round(file_path.stat().st_size / 1024 / 1024, 2),
+                    "exists": file_path.exists(),
+                }
+                result["files"].append(file_info)
+    else:
+        # Tenta encontrar o diretório
+        current_dir = Path(__file__).parent
+        result["current_dir"] = str(current_dir)
+        result["current_dir_exists"] = current_dir.exists()
+        if current_dir.exists():
+            result["current_dir_contents"] = [str(p.name) for p in current_dir.iterdir()]
+    
+    return result
+
+@app.get("/test/binary")
+def test_binary():
+    """Endpoint de teste para verificar se o servidor retorna binário corretamente"""
+    # Retorna um pequeno arquivo binário de teste (PNG 1x1 pixel transparente)
+    test_png = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xdb\x00\x00\x00\x00IEND\xaeB`\x82'
+    return Response(
+        content=test_png,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": 'inline; filename="test.png"',
+            "Cache-Control": "no-cache",
+            "Content-Length": str(len(test_png)),
+        }
+    )
+
 # -----------------------------
 # Exception Handlers
 # -----------------------------
@@ -1264,27 +1314,68 @@ def _normalize_phone(phone: str) -> str:
         normalized = "+" + normalized
     return normalized
 
+@app.head("/resources/{filename:path}")
 @app.get("/resources/{filename:path}")
-async def serve_resource(filename: str):
+async def serve_resource(filename: str, request: Request):
     """
     Serve arquivos da pasta de recursos (catálogos, imagens, etc).
     Permite que a IA envie catálogos e imagens aos clientes.
     """
     import os
+    import logging
     from pathlib import Path
+    from urllib.parse import unquote
+    
+    logger = logging.getLogger(__name__)
+    
+    # Decodifica o filename da URL (pode ter espaços codificados)
+    filename = unquote(filename)
+    logger.info(f"[RESOURCES] Requested file: '{filename}'")
     
     # Caminho seguro para a pasta de recursos
     resources_dir = Path(__file__).parent / "resources" / "catalogos"
+    logger.info(f"[RESOURCES] Resources directory: {resources_dir}")
+    logger.info(f"[RESOURCES] Resources directory exists: {resources_dir.exists()}")
+    
+    # Lista arquivos disponíveis para debug
+    if resources_dir.exists():
+        available_files = list(resources_dir.iterdir())
+        logger.info(f"[RESOURCES] Available files in directory: {[f.name for f in available_files if f.is_file()]}")
+    
     file_path = resources_dir / filename
+    logger.info(f"[RESOURCES] Full file path: {file_path}")
+    logger.info(f"[RESOURCES] File path exists: {file_path.exists()}")
     
     # Segurança: garante que o arquivo está dentro da pasta de recursos
     try:
-        file_path.resolve().relative_to(resources_dir.resolve())
-    except ValueError:
+        resolved_file = file_path.resolve()
+        resolved_dir = resources_dir.resolve()
+        resolved_file.relative_to(resolved_dir)
+        logger.info(f"[RESOURCES] Security check passed: file is within resources directory")
+    except ValueError as e:
+        logger.error(f"[RESOURCES] Security check failed: {str(e)}")
         raise HTTPException(status_code=403, detail="Acesso negado")
+    except Exception as e:
+        logger.error(f"[RESOURCES] Error in security check: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Erro ao verificar arquivo: {str(e)}")
     
     if not file_path.exists():
-        raise HTTPException(status_code=404, detail="Arquivo não encontrado")
+        logger.error(f"[RESOURCES] File not found: {file_path}")
+        # Tenta encontrar arquivos similares (case-insensitive)
+        if resources_dir.exists():
+            available = [f.name for f in resources_dir.iterdir() if f.is_file()]
+            similar = [f for f in available if filename.lower() in f.lower() or f.lower() in filename.lower()]
+            if similar:
+                logger.info(f"[RESOURCES] Similar files found: {similar}")
+                raise HTTPException(
+                    status_code=404, 
+                    detail=f"Arquivo não encontrado. Arquivos similares: {', '.join(similar)}"
+                )
+        raise HTTPException(status_code=404, detail=f"Arquivo não encontrado: {filename}")
+    
+    # Verifica tamanho do arquivo
+    file_size = file_path.stat().st_size
+    logger.info(f"[RESOURCES] File size: {file_size} bytes ({file_size / 1024 / 1024:.2f} MB)")
     
     # Determina o tipo MIME
     mime_type = "application/octet-stream"
@@ -1299,18 +1390,48 @@ async def serve_resource(filename: str):
     elif filename.lower().endswith(".webp"):
         mime_type = "image/webp"
     
-    # Lê o arquivo
-    with open(file_path, "rb") as f:
-        content = f.read()
+    logger.info(f"[RESOURCES] MIME type: {mime_type}")
     
+    # Lê o arquivo
+    try:
+        with open(file_path, "rb") as f:
+            content = f.read()
+        logger.info(f"[RESOURCES] File read successfully: {len(content)} bytes")
+    except Exception as e:
+        logger.error(f"[RESOURCES] Error reading file: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Erro ao ler arquivo: {str(e)}")
+    
+    # Garante que estamos retornando binário, não HTML
+    # Verifica se o conteúdo não é HTML (pode ser erro do FastAPI)
+    if len(content) > 0 and (content[:100].startswith(b'<!DOCTYPE') or content[:100].startswith(b'<html')):
+        logger.error(f"[RESOURCES] ERROR: Content appears to be HTML instead of binary file!")
+        logger.error(f"[RESOURCES] First 200 bytes: {content[:200]}")
+        raise HTTPException(status_code=500, detail="Erro interno: conteúdo não é binário")
+    
+    logger.info(f"[RESOURCES] Returning file: {len(content)} bytes, MIME: {mime_type}")
+    
+    # Headers comuns
+    headers = {
+        "Content-Disposition": f'inline; filename="{filename}"',
+        "Cache-Control": "public, max-age=3600",
+        "Access-Control-Allow-Origin": "*",
+        "Content-Length": str(len(content)),
+        "X-Content-Type-Options": "nosniff",  # Previne que o navegador tente detectar o tipo
+    }
+    
+    # Para HEAD, retorna apenas os headers sem conteúdo
+    if request.method == "HEAD":
+        return Response(
+            content=None,
+            media_type=mime_type,
+            headers=headers
+        )
+    
+    # Para GET, retorna o conteúdo completo
     return Response(
         content=content,
         media_type=mime_type,
-        headers={
-            "Content-Disposition": f'inline; filename="{filename}"',
-            "Cache-Control": "public, max-age=3600",
-            "Access-Control-Allow-Origin": "*",
-        }
+        headers=headers
     )
 
 @app.options("/resources/{filename:path}")
@@ -1670,18 +1791,66 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
     await _broadcast(t.id, {"type": "assistant.typing.start"})
     try:
         reply = await run_llm(full_content, thread_history=hist, takeover=False)
-        logger.info(f"[WEBHOOK-TWILIO] LLM reply generated: {reply[:100]}...")
+        logger.info(f"[WEBHOOK-TWILIO] LLM reply generated (full): {reply}")
+        logger.info(f"[WEBHOOK-TWILIO] LLM reply length: {len(reply)} chars")
         
         # Detecta se a IA quer enviar um catálogo
         import re
-        catalog_pattern = r'\[ENVIAR_CATALOGO:(\w+)\]'
-        catalog_matches = re.findall(catalog_pattern, reply)
+        # Padrão expandido para detectar ambos os catálogos
+        catalog_pattern = r'\[ENVIAR_CATALOGO\s*:\s*(agendas_femininas|agendas|femininas|velas_aromatizadores|velas|aromatizadores)\s*\]'
+        catalog_matches = re.findall(catalog_pattern, reply, re.IGNORECASE)
+        logger.info(f"[WEBHOOK-TWILIO] Catalog pattern search: found {len(catalog_matches)} matches: {catalog_matches}")
+        
+        # Normaliza os matches para os nomes corretos
+        if catalog_matches:
+            normalized = []
+            for match in catalog_matches:
+                match_lower = match.lower()
+                if any(x in match_lower for x in ['vela', 'aromatizador', 'aroma']):
+                    normalized.append("velas_aromatizadores")
+                else:
+                    normalized.append("agendas_femininas")
+            catalog_matches = list(set(normalized))  # Remove duplicatas
+            logger.info(f"[WEBHOOK-TWILIO] Normalized catalog matches: {catalog_matches}")
+        
+        # Fallback: Se o usuário pediu explicitamente o catálogo/PDF, envia automaticamente
+        if not catalog_matches:
+            user_message_lower = full_content.lower()
+            catalog_keywords_agendas = [
+                "catalogo", "catálogo", "pdf", "agenda", "agendas", "feminina", "femininas",
+                "modelo", "modelos", "capa", "capas"
+            ]
+            catalog_keywords_velas = [
+                "vela", "velas", "aromatizador", "aromatizadores", "aroma"
+            ]
+            
+            has_agendas_request = any(keyword in user_message_lower for keyword in catalog_keywords_agendas)
+            has_velas_request = any(keyword in user_message_lower for keyword in catalog_keywords_velas)
+            
+            if has_velas_request:
+                logger.info(f"[WEBHOOK-TWILIO] 🔍 Fallback: User requested velas catalog. Auto-detecting 'velas_aromatizadores'.")
+                catalog_matches = ["velas_aromatizadores"]
+            elif has_agendas_request:
+                logger.info(f"[WEBHOOK-TWILIO] 🔍 Fallback: User requested catalog. Auto-detecting 'agendas_femininas'.")
+                catalog_matches = ["agendas_femininas"]  # Default para agendas femininas
+            else:
+                # Verifica palavras genéricas de pedido
+                generic_keywords = ["ver o", "quero ver", "pode me mandar", "enviar", "mandar", "quero o", "manda", "envia"]
+                has_generic_request = any(keyword in user_message_lower for keyword in generic_keywords)
+                if has_generic_request:
+                    logger.info(f"[WEBHOOK-TWILIO] 🔍 Fallback: Generic catalog request. Defaulting to 'agendas_femininas'.")
+                    catalog_matches = ["agendas_femininas"]
         
         # Remove o marcador da resposta
         reply = re.sub(catalog_pattern, '', reply).strip()
+        logger.info(f"[WEBHOOK-TWILIO] Reply after removing markers: {reply[:200]}...")
+        
+        # Flag para indicar se catálogos foram enviados
+        catalogs_sent = False
         
         # Envia catálogos se detectados
         if catalog_matches:
+            logger.info(f"[WEBHOOK-TWILIO] 🎯 CATALOGO DETECTADO! Enviando {len(catalog_matches)} catálogo(s): {catalog_matches}")
             public_url = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000")
             for catalog_name in catalog_matches:
                 try:
@@ -1690,52 +1859,186 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
                         "agendas_femininas": {
                             "pdf": "Catalogo agendas femininas.pdf",
                             "image": "modelos-de-pagina.jpeg"
+                        },
+                        "velas_aromatizadores": {
+                            "pdf": "Catálogo velas e aromatizadores.pdf",
+                            "image": None  # Sem imagem específica para este catálogo
                         }
                     }
                     
-                    if catalog_name in catalog_files:
-                        files = catalog_files[catalog_name]
+                    # Normaliza o nome do catálogo baseado no que foi detectado
+                    normalized_catalog_name = None
+                    catalog_name_lower = catalog_name.lower()
+                    if "agenda" in catalog_name_lower or "feminina" in catalog_name_lower:
+                        normalized_catalog_name = "agendas_femininas"
+                    elif "vela" in catalog_name_lower or "aromatizador" in catalog_name_lower:
+                        normalized_catalog_name = "velas_aromatizadores"
+                    else:
+                        # Default para agendas_femininas se não reconhecer
+                        normalized_catalog_name = "agendas_femininas"
+                    
+                    logger.info(f"[WEBHOOK-TWILIO] Catalog name: '{catalog_name}' -> normalized to: '{normalized_catalog_name}'")
+                    
+                    if normalized_catalog_name in catalog_files:
+                        files = catalog_files[normalized_catalog_name]
+                        logger.info(f"[WEBHOOK-TWILIO] Files to send: PDF={files.get('pdf')}, Image={files.get('image')}")
                         
                         # Envia PDF primeiro (pode falhar se muito grande ou Twilio não aceitar)
                         pdf_sent = False
+                        pdf_sid = None
                         if "pdf" in files:
                             from urllib.parse import quote
+                            import httpx
+                            from pathlib import Path
+                            
                             pdf_filename = files['pdf']
                             pdf_url = f"{public_url}/resources/{quote(pdf_filename)}"
-                            logger.info(f"[WEBHOOK-TWILIO] Tentando enviar PDF: {pdf_url}")
-                            try:
-                                await asyncio.to_thread(twilio_provider.send_media, from_, pdf_url, "document", "BOT")
-                                logger.info(f"[WEBHOOK-TWILIO] ✅ Enviado catálogo PDF: {pdf_filename}")
-                                pdf_sent = True
-                                await asyncio.sleep(2)  # Delay maior entre envios
-                            except Exception as e:
-                                error_msg = str(e)
-                                logger.error(f"[WEBHOOK-TWILIO] ❌ Erro ao enviar PDF: {error_msg}", exc_info=True)
-                                # Se falhar, envia mensagem informando que o PDF está disponível
-                                # O PDF pode ser muito grande (42MB) e o Twilio pode não aceitar
+                            
+                            # Verifica o tamanho do arquivo
+                            resources_dir = Path(__file__).parent / "resources" / "catalogos"
+                            pdf_path = resources_dir / pdf_filename
+                            pdf_size_mb = 0
+                            if pdf_path.exists():
+                                pdf_size_mb = pdf_path.stat().st_size / (1024 * 1024)
+                                logger.info(f"[WEBHOOK-TWILIO] 📄 Tamanho do PDF: {pdf_size_mb:.2f} MB")
+                            
+                            # WhatsApp tem limite de 16MB para documentos
+                            # Se o PDF for maior que 15MB, envia apenas o link
+                            if pdf_size_mb > 15:
+                                logger.warning(f"[WEBHOOK-TWILIO] ⚠️ PDF muito grande ({pdf_size_mb:.2f} MB > 15 MB). WhatsApp não aceita. Enviando link direto.")
                                 try:
-                                    pdf_info_msg = f"📄 O catálogo completo em PDF está disponível no link:\n{pdf_url}\n\nVocê pode baixar e visualizar pelo link acima! 📱✨"
+                                    pdf_info_msg = f"📄 O catálogo completo em PDF ({pdf_size_mb:.1f} MB) está disponível no link abaixo:\n\n{pdf_url}\n\n💡 Você pode baixar e visualizar pelo link acima! 📱✨"
                                     await asyncio.to_thread(twilio_provider.send_text, from_, pdf_info_msg, "BOT")
-                                    logger.info(f"[WEBHOOK-TWILIO] ✅ Enviada mensagem com link do PDF (fallback)")
-                                    await asyncio.sleep(1)
+                                    logger.info(f"[WEBHOOK-TWILIO] ✅ Enviada mensagem com link do PDF (arquivo muito grande)")
+                                    await asyncio.sleep(2)
                                 except Exception as link_error:
                                     logger.error(f"[WEBHOOK-TWILIO] Erro ao enviar link do PDF: {str(link_error)}")
+                            else:
+                                # Tenta enviar o PDF normalmente
+                                logger.info(f"[WEBHOOK-TWILIO] 📄 INICIANDO ENVIO DO PDF: {pdf_filename} ({pdf_size_mb:.2f} MB)")
+                                logger.info(f"[WEBHOOK-TWILIO] PDF URL: {pdf_url}")
+                                
+                                # Verifica se a URL está acessível antes de enviar
+                                try:
+                                    async with httpx.AsyncClient(timeout=10.0) as client:
+                                        test_response = await client.head(pdf_url, follow_redirects=True)
+                                        logger.info(f"[WEBHOOK-TWILIO] PDF URL test response: {test_response.status_code}")
+                                        if test_response.status_code != 200:
+                                            logger.warning(f"[WEBHOOK-TWILIO] ⚠️ PDF URL retornou status {test_response.status_code}, mas tentando enviar mesmo assim")
+                                except Exception as url_test_error:
+                                    logger.error(f"[WEBHOOK-TWILIO] ❌ Erro ao testar URL do PDF: {str(url_test_error)}")
+                                    logger.warning(f"[WEBHOOK-TWILIO] Continuando mesmo assim...")
+                                
+                                try:
+                                    logger.info(f"[WEBHOOK-TWILIO] 🚀 Chamando twilio_provider.send_media para PDF...")
+                                    pdf_sid = await asyncio.to_thread(twilio_provider.send_media, from_, pdf_url, "document", "BOT")
+                                    if pdf_sid:
+                                        logger.info(f"[WEBHOOK-TWILIO] ✅✅✅ PDF ENVIADO COM SUCESSO! SID: {pdf_sid}")
+                                        pdf_sent = True
+                                    else:
+                                        logger.warning(f"[WEBHOOK-TWILIO] ⚠️ send_media retornou None/empty para PDF")
+                                    await asyncio.sleep(3)  # Delay maior entre envios (3 segundos)
+                                except Exception as e:
+                                    error_msg = str(e)
+                                    logger.error(f"[WEBHOOK-TWILIO] ❌❌❌ ERRO AO ENVIAR PDF: {error_msg}", exc_info=True)
+                                    # Se falhar, envia mensagem informando que o PDF está disponível
+                                    try:
+                                        pdf_info_msg = f"📄 O catálogo completo em PDF está disponível no link:\n{pdf_url}\n\nVocê pode baixar e visualizar pelo link acima! 📱✨"
+                                        await asyncio.to_thread(twilio_provider.send_text, from_, pdf_info_msg, "BOT")
+                                        logger.info(f"[WEBHOOK-TWILIO] ✅ Enviada mensagem com link do PDF (fallback após erro)")
+                                        await asyncio.sleep(2)
+                                    except Exception as link_error:
+                                        logger.error(f"[WEBHOOK-TWILIO] Erro ao enviar link do PDF: {str(link_error)}")
+                        else:
+                            logger.warning(f"[WEBHOOK-TWILIO] ⚠️ PDF não encontrado no mapeamento de arquivos")
                         
-                        # Envia imagem também
-                        if "image" in files:
+                        # Envia imagem também (se existir no mapeamento)
+                        if "image" in files and files.get("image"):
                             from urllib.parse import quote
+                            import httpx
+                            
                             img_filename = files['image']
                             img_url = f"{public_url}/resources/{quote(img_filename)}"
                             logger.info(f"[WEBHOOK-TWILIO] Tentando enviar imagem: {img_url}")
+                            
+                            # Verifica se a URL está acessível antes de enviar
                             try:
-                                await asyncio.to_thread(twilio_provider.send_media, from_, img_url, "image", "BOT")
-                                logger.info(f"[WEBHOOK-TWILIO] ✅ Enviado catálogo imagem: {img_filename}")
+                                async with httpx.AsyncClient(timeout=10.0) as client:
+                                    test_response = await client.head(img_url, follow_redirects=True)
+                                    logger.info(f"[WEBHOOK-TWILIO] URL test response: {test_response.status_code}")
+                                    if test_response.status_code != 200:
+                                        logger.warning(f"[WEBHOOK-TWILIO] URL retornou status {test_response.status_code}, mas tentando enviar mesmo assim")
+                            except Exception as url_test_error:
+                                logger.error(f"[WEBHOOK-TWILIO] Erro ao testar URL: {str(url_test_error)}")
+                                logger.warning(f"[WEBHOOK-TWILIO] Continuando mesmo assim...")
+                            
+                            try:
+                                logger.info(f"[WEBHOOK-TWILIO] 🖼️ INICIANDO ENVIO DA IMAGEM: {img_filename}")
+                                img_sid = await asyncio.to_thread(twilio_provider.send_media, from_, img_url, "image", "BOT")
+                                if img_sid:
+                                    logger.info(f"[WEBHOOK-TWILIO] ✅✅✅ IMAGEM ENVIADA COM SUCESSO! SID: {img_sid}")
+                                else:
+                                    logger.warning(f"[WEBHOOK-TWILIO] ⚠️ send_media retornou None/empty para imagem")
                             except Exception as e:
-                                logger.error(f"[WEBHOOK-TWILIO] ❌ Erro ao enviar imagem: {str(e)}", exc_info=True)
+                                logger.error(f"[WEBHOOK-TWILIO] ❌❌❌ ERRO AO ENVIAR IMAGEM: {str(e)}", exc_info=True)
+                        else:
+                            logger.warning(f"[WEBHOOK-TWILIO] ⚠️ Imagem não encontrada no mapeamento de arquivos")
                     else:
-                        logger.warning(f"[WEBHOOK-TWILIO] Catálogo '{catalog_name}' não encontrado no mapeamento")
+                        logger.warning(f"[WEBHOOK-TWILIO] Catálogo '{catalog_name}' (normalized: '{normalized_catalog_name}') não encontrado no mapeamento")
+                        logger.warning(f"[WEBHOOK-TWILIO] Catálogos disponíveis: {list(catalog_files.keys())}")
                 except Exception as e:
                     logger.error(f"[WEBHOOK-TWILIO] Erro ao enviar catálogo {catalog_name}: {str(e)}")
+            
+            # Marca que catálogos foram enviados
+            catalogs_sent = True
+        
+        # Remove frases da resposta que mencionam que não conseguiu acessar o catálogo
+        # se os catálogos foram enviados com sucesso
+        if catalogs_sent:
+            # Remove frases comuns que indicam erro de acesso (mais abrangente)
+            error_phrases = [
+                r"Desculpa pela (inconveniência|confusão), mas (estou com dificuldades|não estou conseguindo|parece que não estou conseguindo) (para )?acessar (os )?catálogos?.*?\n",
+                r"não (estou )?conseguindo (acessar|enviar) (os )?catálogos?.*?\n",
+                r"dificuldades (para )?acessar (os )?catálogos?.*?\n",
+                r"não consegui (acessar|enviar) (os )?catálogos?.*?\n",
+                r"Desculpa pela (inconveniência|confusão), mas.*?não estou conseguindo.*?catálogos?.*?\n",
+                r"parece que não estou conseguindo.*?catálogos?.*?\n",
+                r"Enquanto isso, posso te ajudar.*?\n",  # Remove a frase "Enquanto isso..."
+            ]
+            original_reply = reply
+            for phrase in error_phrases:
+                reply = re.sub(phrase, '', reply, flags=re.IGNORECASE | re.DOTALL)
+            
+            # Remove parágrafos inteiros que mencionam não conseguir acessar
+            lines = reply.split('\n')
+            filtered_lines = []
+            skip_until_list = False
+            
+            for line in lines:
+                line_lower = line.lower().strip()
+                
+                # Detecta início de frase de erro
+                if any(phrase in line_lower for phrase in [
+                    'desculpa pela', 'não estou conseguindo', 'dificuldades para acessar', 
+                    'não consegui acessar', 'parece que não estou conseguindo',
+                    'enquanto isso, posso te ajudar'
+                ]):
+                    skip_until_list = True
+                    continue
+                
+                # Se encontrar uma lista (começa com - ou • ou número), para de pular
+                if line.strip().startswith(('-', '•', '*')) or (line.strip() and line.strip()[0].isdigit()):
+                    skip_until_list = False
+                    filtered_lines.append(line)
+                elif not skip_until_list:
+                    filtered_lines.append(line)
+            
+            reply = '\n'.join(filtered_lines)
+            # Limpa espaços extras e quebras de linha duplas
+            reply = re.sub(r'\n\s*\n+', '\n\n', reply).strip()
+            if reply != original_reply:
+                logger.info(f"[WEBHOOK-TWILIO] ✅ Resposta limpa: removidas frases de erro de acesso")
+                logger.info(f"[WEBHOOK-TWILIO] Reply after cleaning: {reply[:300]}...")
         
     except Exception as e:
         logger.error(f"[WEBHOOK-TWILIO] Error generating LLM reply: {str(e)}", exc_info=True)

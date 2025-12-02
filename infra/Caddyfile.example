@@ -1,0 +1,93 @@
+# Caddyfile de exemplo para roteamento correto
+# Copie este arquivo para /etc/caddy/Caddyfile ou onde o Caddy está configurado
+# 
+# IMPORTANTE: Após modificar, recarregue o Caddy:
+#   sudo systemctl reload caddy
+#   ou
+#   caddy reload --config /etc/caddy/Caddyfile
+
+thatamimos.swaybrasil.com {
+    # Roteia rotas da API para o container da API (porta 8000)
+    # O handle_path remove automaticamente o prefixo /api antes de repassar
+    handle_path /api/* {
+        reverse_proxy localhost:8000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote}
+            header_up X-Forwarded-For {remote}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    # Roteia recursos (arquivos) diretamente para a API
+    handle /resources/* {
+        reverse_proxy localhost:8000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote}
+            header_up X-Forwarded-For {remote}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    # Roteia webhooks diretamente para a API
+    handle /webhooks/* {
+        reverse_proxy localhost:8000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote}
+            header_up X-Forwarded-For {remote}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    # Roteia endpoints de debug diretamente para a API
+    handle /debug/* {
+        reverse_proxy localhost:8000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote}
+            header_up X-Forwarded-For {remote}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    # Roteia /test para a API (endpoint de teste)
+    handle /test/* {
+        reverse_proxy localhost:8000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote}
+            header_up X-Forwarded-For {remote}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    # Roteia /media para a API (proxy de mídia)
+    handle /media/* {
+        reverse_proxy localhost:8000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote}
+            header_up X-Forwarded-For {remote}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    # Roteia /health para a API
+    handle /health {
+        reverse_proxy localhost:8000 {
+            header_up Host {host}
+        }
+    }
+    
+    # Tudo mais vai para o frontend (porta 3000)
+    handle {
+        reverse_proxy localhost:3000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote}
+            header_up X-Forwarded-For {remote}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    # Logs (opcional)
+    log {
+        output file /var/log/caddy/thatamimos.log
+        format json
+    }
+}

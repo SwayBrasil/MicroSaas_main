@@ -517,21 +517,24 @@ async def run_llm(
     # Monta a lista de mensagens no formato da API
     messages: List[Dict[str, str]] = []
     
+    # RAG desabilitado - não há documentos RAG neste projeto
     # Carrega contexto RAG relevante
-    print(f"[RAG] Processando mensagem: {message[:100]}...")
-    rag_context = _get_rag_context(message, thread_history)
+    # print(f"[RAG] Processando mensagem: {message[:100]}...")
+    # rag_context = _get_rag_context(message, thread_history)
+    rag_context = None  # RAG desabilitado
     
-    # Monta system prompt com instruções base + contexto RAG
+    # Monta system prompt com instruções base (sem RAG)
     system_content = AGENT_INSTRUCTIONS
-    if rag_context:
-        system_content += "\n\n--- DOCUMENTOS DE CONHECIMENTO (RAG) ---\n"
-        system_content += "Use as informações abaixo para responder com precisão:\n\n"
-        system_content += rag_context
-        system_content += "\n--- FIM DOS DOCUMENTOS RAG ---\n"
-        system_content += "\nIMPORTANTE: Sempre priorize as informações dos documentos RAG acima quando houver conflito com outras instruções."
-        print(f"[RAG] ✅ Contexto RAG adicionado ao system prompt")
-    else:
-        print(f"[RAG] ℹ️  Nenhum documento RAG relevante detectado")
+    # RAG desabilitado - não carrega documentos externos
+    # if rag_context:
+    #     system_content += "\n\n--- DOCUMENTOS DE CONHECIMENTO (RAG) ---\n"
+    #     system_content += "Use as informações abaixo para responder com precisão:\n\n"
+    #     system_content += rag_context
+    #     system_content += "\n--- FIM DOS DOCUMENTOS RAG ---\n"
+    #     system_content += "\nIMPORTANTE: Sempre priorize as informações dos documentos RAG acima quando houver conflito com outras instruções."
+    #     print(f"[RAG] ✅ Contexto RAG adicionado ao system prompt")
+    # else:
+    #     print(f"[RAG] ℹ️  Nenhum documento RAG relevante detectado")
     
     if system_content:
         messages.append({"role": "system", "content": system_content})
