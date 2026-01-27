@@ -19,6 +19,7 @@ pydantic==2.9.2
 
 # HTTP e APIs externas
 httpx==0.27.2
+requests>=2.31.0
 openai==1.52.0
 twilio>=9.0.0,<10
 

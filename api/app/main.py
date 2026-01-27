@@ -160,6 +160,29 @@ async def all_exception_handler(request: Request, exc: Exception):
 def health():
     return {"ok": True}
 
+@app.get("/debug/blocklist")
+def debug_blocklist(reload: bool = False):
+    """
+    Endpoint de debug para verificar o status da blocklist.
+    
+    Args:
+        reload: Se True, força o recarregamento da blocklist
+    """
+    if reload:
+        _load_blocklist(force_reload=True)
+    
+    blocklist_env = os.getenv("WHATSAPP_BLOCKLIST_E164", "").strip()
+    
+    return {
+        "status": "ok",
+        "blocklist_loaded": _BLOCKLIST_LOADED,
+        "blocklist_size": len(_BLOCKLIST_SET),
+        "blocklist_numbers": sorted(list(_BLOCKLIST_SET)),
+        "env_var_raw": blocklist_env[:200] + "..." if len(blocklist_env) > 200 else blocklist_env,
+        "env_var_length": len(blocklist_env),
+        "reloaded": reload
+    }
+
 # ------- Routers extras -------
 from app.routers import takeover
 from app.routers import tasks
@@ -1674,6 +1697,14 @@ async def meta_webhook(req: Request, db: Session = Depends(get_db)):
     # Normaliza o número do Meta também
     from_ = _normalize_phone(from_)
     
+    # ⚠️ BLOQUEIO ABSOLUTO: Verifica blocklist ANTES de qualquer processamento
+    is_blocked = is_blocked_number(from_)
+    logger = logging.getLogger(__name__)
+    logger.info(f"[WEBHOOK-META] 🔍 Blocklist check: number={from_}, is_blocked={is_blocked}")
+    if is_blocked:
+        logger.info(f"[META][BLOCKED] Ignorado | from={from_} | reason=blocklist")
+        return {"status": "ignored", "reason": "blocked_number"}
+    
     # Busca thread existente - normaliza o número do banco também para comparação
     t = (
         db.query(Thread)
@@ -1829,28 +1860,58 @@ def _normalize_phone(phone: str) -> str:
 # Blocklist de números
 # -----------------------------
 _BLOCKLIST_SET: Set[str] = set()
+_BLOCKLIST_LOADED: bool = False
 
-def _load_blocklist():
+def _load_blocklist(force_reload: bool = False):
     """
     Carrega a blocklist de números do ambiente e normaliza para E.164.
     Executado uma vez no startup ou lazy-loaded.
+    
+    Args:
+        force_reload: Se True, força o recarregamento mesmo se já foi carregado
     """
-    global _BLOCKLIST_SET
-    if _BLOCKLIST_SET:
+    global _BLOCKLIST_SET, _BLOCKLIST_LOADED
+    
+    if _BLOCKLIST_LOADED and not force_reload:
         return  # Já carregado
     
     blocklist_env = os.getenv("WHATSAPP_BLOCKLIST_E164", "").strip()
+    logger = logging.getLogger("uvicorn.error")
+    
+    logger.info(f"[BLOCKLIST] Carregando blocklist... (force_reload={force_reload})")
+    logger.info(f"[BLOCKLIST] Variável de ambiente (raw): '{blocklist_env[:200]}...' (truncado)")
+    
     if not blocklist_env:
         _BLOCKLIST_SET = set()
+        _BLOCKLIST_LOADED = True
+        logger.warning(f"[BLOCKLIST] ⚠️ Variável WHATSAPP_BLOCKLIST_E164 está vazia ou não definida!")
         return
     
     # Divide por vírgula e normaliza cada número
     numbers = [n.strip() for n in blocklist_env.split(",") if n.strip()]
-    _BLOCKLIST_SET = {_normalize_phone(num) for num in numbers}
+    logger.info(f"[BLOCKLIST] Números encontrados na string (antes da normalização): {len(numbers)}")
     
-    logging.getLogger("uvicorn.error").info(
-        f"[BLOCKLIST] Carregados {len(_BLOCKLIST_SET)} números bloqueados"
-    )
+    # Normaliza cada número e remove duplicatas
+    normalized_numbers = []
+    for num in numbers:
+        try:
+            normalized = _normalize_phone(num)
+            if normalized:
+                normalized_numbers.append(normalized)
+            else:
+                logger.warning(f"[BLOCKLIST] ⚠️ Número '{num}' não pôde ser normalizado")
+        except Exception as e:
+            logger.error(f"[BLOCKLIST] ❌ Erro ao normalizar número '{num}': {e}")
+    
+    _BLOCKLIST_SET = set(normalized_numbers)
+    _BLOCKLIST_LOADED = True
+    
+    logger.info(f"[BLOCKLIST] ✅ Carregados {len(_BLOCKLIST_SET)} números bloqueados (após normalização)")
+    if _BLOCKLIST_SET:
+        # Log todos os números para debug (ajuda a identificar problemas)
+        logger.info(f"[BLOCKLIST] Números bloqueados: {sorted(list(_BLOCKLIST_SET))}")
+    else:
+        logger.warning(f"[BLOCKLIST] ⚠️ Blocklist está vazia após processamento!")
 
 def is_blocked_number(from_e164: str) -> bool:
     """
@@ -1862,15 +1923,48 @@ def is_blocked_number(from_e164: str) -> bool:
     Returns:
         True se o número estiver bloqueado, False caso contrário
     """
-    if not _BLOCKLIST_SET:
-        _load_blocklist()
+    logger = logging.getLogger("uvicorn.error")
+    
+    # Recarrega a blocklist se não foi carregada ainda
+    if not _BLOCKLIST_LOADED or not _BLOCKLIST_SET:
+        logger.warning(f"[BLOCKLIST] Blocklist não carregada ou vazia, recarregando...")
+        _load_blocklist(force_reload=True)
     
     if not from_e164:
+        logger.warning(f"[BLOCKLIST] Número vazio recebido para verificação")
         return False
     
     # Normaliza o número para garantir formato consistente
-    normalized = _normalize_phone(from_e164)
-    return normalized in _BLOCKLIST_SET
+    try:
+        normalized = _normalize_phone(from_e164)
+    except Exception as e:
+        logger.error(f"[BLOCKLIST] ❌ Erro ao normalizar número '{from_e164}': {e}")
+        return False
+    
+    if not normalized:
+        logger.warning(f"[BLOCKLIST] Número '{from_e164}' não pôde ser normalizado")
+        return False
+    
+    # Debug: log da verificação
+    is_blocked = normalized in _BLOCKLIST_SET
+    
+    # Log detalhado para debug
+    logger.info(f"[BLOCKLIST] Verificando número: original='{from_e164}' -> normalizado='{normalized}' -> bloqueado={is_blocked}")
+    logger.info(f"[BLOCKLIST] Tamanho da blocklist: {len(_BLOCKLIST_SET)} números")
+    
+    if is_blocked:
+        logger.warning(f"[BLOCKLIST] 🚫 NÚMERO BLOQUEADO: {normalized}")
+    else:
+        # Verifica se há números similares na blocklist (para debug)
+        similar = [b for b in _BLOCKLIST_SET if normalized[-8:] == b[-8:]]  # últimos 8 dígitos
+        if similar:
+            logger.warning(f"[BLOCKLIST] ⚠️ Número {normalized} não bloqueado, mas há similar na blocklist: {similar}")
+        # Log alguns números da blocklist para comparação (apenas em modo debug)
+        if _BLOCKLIST_SET and logger.isEnabledFor(logging.DEBUG):
+            sample = list(_BLOCKLIST_SET)[:5]
+            logger.debug(f"[BLOCKLIST] Exemplo de números na blocklist: {sample}")
+    
+    return is_blocked
 
 @app.head("/resources/{filename:path}")
 @app.get("/resources/{filename:path}")
@@ -2076,6 +2170,13 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
         from_ = _normalize_phone(from_raw)  # Normaliza o número
         body = form.get("Body", "") or ""
         
+        # ⚠️ BLOQUEIO ABSOLUTO: Verifica blocklist ANTES de qualquer processamento
+        is_blocked = is_blocked_number(from_)
+        logger.info(f"[WEBHOOK-TWILIO] 🔍 Blocklist check: number={from_}, is_blocked={is_blocked}")
+        if is_blocked:
+            logger.info(f"[TWILIO][BLOCKED] Ignorado | from={from_} | reason=blocklist")
+            return {"status": "ignored", "reason": "blocked_number"}
+        
         # Detecta mídia (Twilio envia NumMedia quando há anexos)
         num_media = int(form.get("NumMedia", "0") or "0")
         
@@ -2178,12 +2279,16 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
         # Extrai número do telefone - Z-API pode enviar em diferentes formatos
         phone_digits = payload.get("phone", "") or payload.get("phoneNumber", "") or payload.get("from", "")
         
+        # Log do número bruto para debug
+        logger.info(f"[WEBHOOK-ZAPI] 🔍 Phone raw from payload: phone={payload.get('phone')}, phoneNumber={payload.get('phoneNumber')}, from={payload.get('from')}")
+        
         # Se ainda não encontrou, tenta extrair de outros campos
         if not phone_digits:
             # Tenta extrair de "key" (formato: "5544999999999@s.whatsapp.net")
             key = payload.get("key", {})
             if isinstance(key, dict):
                 phone_digits = key.get("remoteJid", "").split("@")[0] if "@" in key.get("remoteJid", "") else ""
+                logger.info(f"[WEBHOOK-ZAPI] 🔍 Phone from key.remoteJid: {phone_digits}")
         
         if not phone_digits:
             logger.warning(f"[WEBHOOK-ZAPI] ❌ No phone number found in payload")
@@ -2193,16 +2298,20 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
         # Remove @s.whatsapp.net se presente
         phone_digits = phone_digits.replace("@s.whatsapp.net", "").replace("@c.us", "")
         
+        logger.info(f"[WEBHOOK-ZAPI] 🔍 Phone digits after cleanup: {phone_digits}")
+        
         # Converte para E.164: "5544999999999" => "+5544999999999"
         from_e164 = "+" + phone_digits if not phone_digits.startswith("+") else phone_digits
         
         # Normaliza usando a função centralizada (garante formato consistente)
         from_e164 = _normalize_phone(from_e164)
         
-        logger.info(f"[WEBHOOK-ZAPI] 📱 Phone extracted: {from_e164}")
+        logger.info(f"[WEBHOOK-ZAPI] 📱 Phone extracted and normalized: {from_e164}")
         
         # ⚠️ BLOQUEIO ABSOLUTO: Verifica blocklist ANTES de qualquer processamento
-        if is_blocked_number(from_e164):
+        is_blocked = is_blocked_number(from_e164)
+        logger.info(f"[WEBHOOK-ZAPI] 🔍 Blocklist check: number={from_e164}, is_blocked={is_blocked}")
+        if is_blocked:
             logger.info(f"[ZAPI][BLOCKED] Ignorado | from={from_e164} | reason=blocklist")
             return {"ok": True, "ignored": "blocked_number"}
         

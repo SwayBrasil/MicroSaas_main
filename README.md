@@ -1,6 +1,6 @@
 # SWAY · Plataforma de Atendimento Inteligente
 
-Plataforma completa de atendimento com **IAs Verticais** especializadas por setor. Sistema full-stack com **FastAPI**, **React (Vite)**, integração **WhatsApp (Twilio)** e agente comercial/consultivo automatizado.
+Plataforma completa de atendimento com **IAs Verticais** especializadas por setor. Sistema full-stack com **FastAPI**, **React (Vite)**, integração **WhatsApp (Z-API, Twilio, Meta)** e agente comercial/consultivo automatizado.
 
 ---
 
@@ -22,11 +22,11 @@ Plataforma completa de atendimento com **IAs Verticais** especializadas por seto
 ## 🧱 Arquitetura
 
 ```
-api/         # FastAPI + SQLAlchemy + OpenAI + Twilio
+api/         # FastAPI + SQLAlchemy + OpenAI + WhatsApp Providers
   ├── app/
   │   ├── agent_instructions.txt  # Prompt do agente comercial
   │   ├── routers/                # CRM, Profile, Tasks, Takeover
-  │   ├── providers/              # Twilio, Meta (WhatsApp)
+  │   ├── providers/              # Z-API, Twilio, Meta (WhatsApp)
   │   └── services/               # LLM, Media Processor
 frontend/    # React + Vite + TypeScript
   ├── pages/                      # Chat, Dashboard, Contacts, Kanban, Tasks
@@ -40,7 +40,8 @@ infra/       # docker-compose.yml + .env
 
 * Docker Desktop
 * Ngrok (ou similar) para expor a API durante desenvolvimento
-* Conta Twilio (WhatsApp Business API ou Sandbox) e chave OpenAI
+* Provedor WhatsApp: **Z-API** (padrão), Twilio ou Meta
+* Chave OpenAI
 
 ---
 
@@ -61,11 +62,19 @@ OPENAI_API_KEY=sk-...
 OPENAI_MODEL=gpt-4o-mini
 AGENT_INSTRUCTIONS_FILE=/app/app/agent_instructions.txt
 JWT_SECRET=um_segredo_longo_aqui
-WHATSAPP_PROVIDER=twilio
 
-TWILIO_ACCOUNT_SID=AC...
-TWILIO_AUTH_TOKEN=...
-TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
+# WhatsApp Provider (zapi, twilio ou meta)
+WHATSAPP_PROVIDER=zapi
+
+# Z-API (Provider Padrão)
+ZAPI_INSTANCE_ID=seu_instance_id
+ZAPI_TOKEN=seu_token
+ZAPI_CLIENT_TOKEN=seu_client_token
+
+# Twilio (Opcional, se usar)
+# TWILIO_ACCOUNT_SID=AC...
+# TWILIO_AUTH_TOKEN=...
+# TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
 
 PUBLIC_BASE_URL=https://<seu-ngrok>.ngrok-free.app
 VITE_API_BASE_URL=http://localhost:8000
@@ -101,32 +110,39 @@ docker compose -f infra/docker-compose.yml up --build
 
 ---
 
-## 💬 WhatsApp (Twilio)
+## 💬 WhatsApp
 
-### Sandbox (Desenvolvimento)
+### Z-API (Provider Padrão)
 
-1. No **Twilio Console → Messaging → Try it out → WhatsApp → Sandbox settings**:
+1. Configure as variáveis no `.env`:
+   ```env
+   WHATSAPP_PROVIDER=zapi
+   ZAPI_INSTANCE_ID=seu_instance_id
+   ZAPI_TOKEN=seu_token
+   ZAPI_CLIENT_TOKEN=seu_client_token
+   ```
+
+2. No **Painel Z-API**, configure o webhook:
+   ```
+   POST https://<seu-ngrok>/webhooks/zapi
+   ```
+
+3. Envie mensagens do WhatsApp — elas aparecerão no inbox web.
+
+**Documentação:** Veja `docs/MIGRACAO_ZAPI_COMPLETA.md` para detalhes completos.
+
+### Twilio (Alternativo)
+
+1. Configure `WHATSAPP_PROVIDER=twilio` no `.env`
+
+2. No **Twilio Console → Messaging → Try it out → WhatsApp → Sandbox settings**:
    * **When a message comes in**: `POST https://<seu-ngrok>/webhooks/twilio`
-   * **Status callback URL**: (opcional)
 
-2. Do seu WhatsApp, envie `join <seu-código>` para o número do Sandbox (geralmente **+1 415 523 8886**).
+3. Do seu WhatsApp, envie `join <seu-código>` para o número do Sandbox.
 
-3. Envie mensagens para o número do Sandbox — elas aparecerão no inbox web.
+### Meta/Facebook (Alternativo)
 
-### WhatsApp Business API (Produção)
-
-Configure o webhook no Twilio Console apontando para:
-```
-POST https://<seu-dominio>/webhooks/twilio
-```
-
-**Teste rápido (curl):**
-
-```bash
-curl -X POST "https://<seu-ngrok>/webhooks/twilio" \
-  -d "From=whatsapp:+5561984081114" \
-  --data-urlencode "Body=olá via curl"
-```
+Configure `WHATSAPP_PROVIDER=meta` e as credenciais Meta no `.env`.
 
 ---
 
@@ -178,6 +194,7 @@ O agente comercial está configurado em `api/app/agent_instructions.txt` e funci
 * `POST /takeover/{thread_id}/human-reply` → Resposta manual
 
 ### Webhooks
+* `POST /webhooks/zapi` → Recebe mensagens do WhatsApp (Z-API - padrão)
 * `POST /webhooks/twilio` → Recebe mensagens do WhatsApp (Twilio)
 * `GET/POST /webhooks/meta` → Webhook Meta/Facebook (alternativo)
 

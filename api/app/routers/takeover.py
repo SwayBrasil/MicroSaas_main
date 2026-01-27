@@ -6,8 +6,8 @@ from app.models import Thread, Message, User
 from app.schemas import TakeoverToggle, HumanReplyBody
 from app.auth import get_current_user
 
-# ✅ provider Twilio
-from app.providers import twilio as twilio_provider
+# ✅ provider WhatsApp (facade - Z-API ou Twilio)
+from app.providers import send_text as whatsapp_send_text
 
 router = APIRouter(prefix="/threads", tags=["takeover"])
 
@@ -41,11 +41,11 @@ def human_reply(thread_id: int, body: HumanReplyBody,
         return {"ok": True, "message_id": msg.id, "sent": False}
 
     try:
-        sid = twilio_provider.send_text(phone, body.content)  # <- síncrono, sem await
-        print(f"[HUMAN-REPLY][TWILIO] thread={t.id} to={phone} sid={sid}")
+        sid = whatsapp_send_text(phone, body.content)  # <- síncrono, sem await
+        print(f"[HUMAN-REPLY][WHATSAPP] thread={t.id} to={phone} id={sid}")
         sent = True
     except Exception as e:
-        print(f"[HUMAN-REPLY][TWILIO][ERROR] thread={t.id} to={phone} err={e}")
+        print(f"[HUMAN-REPLY][WHATSAPP][ERROR] thread={t.id} to={phone} err={e}")
         sent = False
 
     return {"ok": True, "message_id": msg.id, "sent": sent}
