@@ -8,6 +8,7 @@ export type Thread = {
   lead_score?: number | null;
   lead_level?: "frio" | "morno" | "quente" | null;
   metadata?: any;
+  human_takeover?: boolean;  // Indica se um humano assumiu a conversa
 };
 
 export type Message = {

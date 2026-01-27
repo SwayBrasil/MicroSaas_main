@@ -698,6 +698,9 @@ export default function Chat() {
 
   // takeover (estado local; persistido no backend ao alternar)
   const [takeoverActive, setTakeoverActive] = useState<boolean>(false);
+  // Ref para rastrear se o takeover foi ativado manualmente pelo usuário
+  // Isso previne que atualizações automáticas desativem o takeover
+  const takeoverManuallyActivated = useRef<boolean>(false);
 
   // Lead Tagging (tempo real)
   const [leadFilter, setLeadFilter] = useState<LeadLevel | "todos">("todos");
@@ -780,12 +783,22 @@ export default function Chat() {
         setErrorMsg(null);
         const msgs = await getMessages(Number(activeId));
         setMessages(msgs as any);
-        setTakeoverActive(false);
+        
+        // Sincroniza o estado de takeover com o backend
+        const t = threads.find(x => String(x.id) === activeId);
+        if (t) {
+          const takeoverState = t.human_takeover ?? false;
+          setTakeoverActive(takeoverState);
+          // Reseta o ref ao trocar de thread e sincroniza com o estado do backend
+          takeoverManuallyActivated.current = takeoverState;
+          refreshLeadForThread(t, msgs as any);
+        } else {
+          setTakeoverActive(false);
+          takeoverManuallyActivated.current = false;
+        }
+        
         setAssistantBuffer("");
         setIsTyping(false);
-
-        const t = threads.find(x => String(x.id) === activeId);
-        if (t) refreshLeadForThread(t, msgs as any);
 
         requestAnimationFrame(() => {
           listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
@@ -871,21 +884,45 @@ export default function Chat() {
         if (t) {
           refreshLeadForThread(t, serverMsgs as any);
           // Atualiza a thread na lista para refletir nova mensagem
-          if (serverMsgs && serverMsgs.length > 0) {
-            const lastMsg = serverMsgs[serverMsgs.length - 1];
-            setThreads((prev) => {
-              const updated = prev.map((th) => 
-                String(th.id) === activeId
-                  ? { ...th, last_message: lastMsg.content, last_message_at: lastMsg.created_at }
-                  : th
-              );
-              // Reordena: thread atualizada vai para o topo
-              return updated.sort((a, b) => {
-                const timeA = a.last_message_at ? new Date(a.last_message_at).getTime() : (a.created_at ? new Date(a.created_at).getTime() : 0);
-                const timeB = b.last_message_at ? new Date(b.last_message_at).getTime() : (b.created_at ? new Date(b.created_at).getTime() : 0);
-                return timeB - timeA;
-              });
+          // IMPORTANTE: Preserva o estado de human_takeover para não perder o takeover
+          setThreads((prev) => {
+            const updated = prev.map((th) => {
+              if (String(th.id) === activeId) {
+                const updatedThread = { ...th };
+                if (serverMsgs && serverMsgs.length > 0) {
+                  const lastMsg = serverMsgs[serverMsgs.length - 1];
+                  updatedThread.last_message = lastMsg.content;
+                  updatedThread.last_message_at = lastMsg.created_at;
+                }
+                // Preserva o estado de takeover - não sobrescreve se já estiver definido
+                if (updatedThread.human_takeover === undefined && th.human_takeover !== undefined) {
+                  updatedThread.human_takeover = th.human_takeover;
+                }
+                return updatedThread;
+              }
+              return th;
             });
+            // Reordena: thread atualizada vai para o topo
+            return updated.sort((a, b) => {
+              const timeA = a.last_message_at ? new Date(a.last_message_at).getTime() : (a.created_at ? new Date(a.created_at).getTime() : 0);
+              const timeB = b.last_message_at ? new Date(b.last_message_at).getTime() : (b.created_at ? new Date(b.created_at).getTime() : 0);
+              return timeB - timeA;
+            });
+          });
+          
+          // Sincroniza o estado de takeover do backend
+          // IMPORTANTE: Se o takeover foi ativado manualmente, NÃO desativa automaticamente
+          if (t.human_takeover !== undefined) {
+            if (t.human_takeover === true) {
+              setTakeoverActive(true);
+              takeoverManuallyActivated.current = true;
+            } else if (!takeoverManuallyActivated.current) {
+              // Só desativa se não foi ativado manualmente pelo usuário
+              // Isso previne que atualizações automáticas desativem o takeover
+              setTakeoverActive(false);
+            }
+            // Se takeoverManuallyActivated.current é true, mantém o estado ativo
+            // mesmo se o backend retornar false (pode ser condição de corrida)
           }
         }
       } catch {
@@ -919,6 +956,23 @@ export default function Chat() {
         });
         setThreads(sorted);
         
+        // Sincroniza o estado de takeover da thread ativa
+        // IMPORTANTE: Se o takeover foi ativado manualmente, NÃO desativa automaticamente
+        if (activeId) {
+          const activeThread = sorted.find((st) => String(st.id) === activeId);
+          if (activeThread && activeThread.human_takeover !== undefined) {
+            if (activeThread.human_takeover === true) {
+              setTakeoverActive(true);
+              takeoverManuallyActivated.current = true;
+            } else if (!takeoverManuallyActivated.current) {
+              // Só desativa se não foi ativado manualmente pelo usuário
+              setTakeoverActive(false);
+            }
+            // Se takeoverManuallyActivated.current é true, mantém o estado ativo
+            // mesmo se o backend retornar false (pode ser condição de corrida)
+          }
+        }
+        
         const CONC = 3;
         for (let i = 0; i < sorted.length; i += CONC) {
           await Promise.all(sorted.slice(i, i + CONC).map(t => refreshLeadForThread(t)));
@@ -928,7 +982,7 @@ export default function Chat() {
       }
     }, 15000);
     return () => window.clearInterval(interval);
-  }, [threads.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [threads.length, activeId, takeoverActive]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Scroll automático quando chegam novas mensagens */
   useEffect(() => {
@@ -975,6 +1029,23 @@ export default function Chat() {
     try {
       await setTakeover(Number(activeId), next);
       setTakeoverActive(next);
+      
+      // Marca se foi ativado manualmente pelo usuário
+      if (next) {
+        takeoverManuallyActivated.current = true;
+      } else {
+        takeoverManuallyActivated.current = false;
+      }
+      
+      // Atualiza o estado na lista de threads também
+      // IMPORTANTE: Garante que o estado seja persistido corretamente
+      setThreads((prev) => 
+        prev.map((th) => 
+          String(th.id) === activeId 
+            ? { ...th, human_takeover: next }
+            : th
+        )
+      );
     } catch (e: any) {
       setErrorMsg(e?.message || "Falha ao alternar takeover.");
     }
@@ -1020,13 +1091,23 @@ export default function Chat() {
       if (t) {
         refreshLeadForThread(t); // repontua depois do envio
         // Atualiza thread e move para o topo (estilo WhatsApp)
+        // IMPORTANTE: Preserva o estado de human_takeover
         setThreads((prev) => {
           const now = new Date().toISOString();
-          const updated = prev.map((th) => 
-            String(th.id) === activeId
-              ? { ...th, last_message: content, last_message_at: now }
-              : th
-          );
+          const updated = prev.map((th) => {
+            if (String(th.id) === activeId) {
+              const updatedThread = { ...th, last_message: content, last_message_at: now };
+              // Preserva o estado de takeover - não perde o takeover ao atualizar
+              if (updatedThread.human_takeover === undefined && th.human_takeover !== undefined) {
+                updatedThread.human_takeover = th.human_takeover;
+              } else if (takeoverActive) {
+                // Se estamos em takeover, garante que o estado está correto
+                updatedThread.human_takeover = true;
+              }
+              return updatedThread;
+            }
+            return th;
+          });
           // Reordena: thread atualizada vai para o topo
           return updated.sort((a, b) => {
             const timeA = a.last_message_at ? new Date(a.last_message_at).getTime() : (a.created_at ? new Date(a.created_at).getTime() : 0);

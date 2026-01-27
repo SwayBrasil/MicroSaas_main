@@ -1608,6 +1608,13 @@ async def _process_incoming_whatsapp_message(
     
     await _broadcast(t.id, {"type": "assistant.typing.stop"})
 
+    # 🔒 VERIFICAÇÃO FINAL: Revalida takeover antes de enviar resposta
+    # Isso previne race conditions onde o takeover foi ativado durante o processamento
+    db.refresh(t)  # Atualiza o objeto do banco para pegar o estado mais recente
+    if getattr(t, "human_takeover", False):
+        logger.info(f"[WEBHOOK-{provider_name}] ⚠️ Thread {t.id} takeover ativado durante processamento, cancelando envio")
+        return {"status": "ok", "skipped_llm": True, "reason": "takeover_activated_during_processing"}
+
     m_assist = Message(thread_id=t.id, role="assistant", content=reply)
     db.add(m_assist)
     db.commit()
@@ -1813,6 +1820,13 @@ async def meta_webhook(req: Request, db: Session = Depends(get_db)):
     await _broadcast(t.id, {"type": "assistant.typing.start"})
     reply = await run_llm(text_in, thread_history=hist, takeover=False)
     await _broadcast(t.id, {"type": "assistant.typing.stop"})
+
+    # 🔒 VERIFICAÇÃO FINAL: Revalida takeover antes de enviar resposta
+    db.refresh(t)  # Atualiza o objeto do banco para pegar o estado mais recente
+    if getattr(t, "human_takeover", False):
+        logger = logging.getLogger(__name__)
+        logger.info(f"[WEBHOOK-META] ⚠️ Thread {t.id} takeover ativado durante processamento, cancelando envio")
+        return {"status": "ok", "skipped_llm": True, "reason": "takeover_activated_during_processing"}
 
     m_assist = Message(thread_id=t.id, role="assistant", content=reply)
     db.add(m_assist)

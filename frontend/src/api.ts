@@ -56,6 +56,7 @@ export type Thread = {
   last_message?: string | null;  // Preview da última mensagem
   last_message_at?: string | null;  // Data da última mensagem
   created_at?: string | null;  // Data de criação da thread
+  human_takeover?: boolean;  // Indica se um humano assumiu a conversa
 };
 
 export type Message = {
