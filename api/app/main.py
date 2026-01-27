@@ -620,6 +620,9 @@ def _update_existing_contacts(db: Session) -> None:
 
 @app.on_event("startup")
 def seed_user_and_migrate():
+    # Carrega blocklist de números bloqueados
+    _load_blocklist()
+    
     db = SessionLocal()
     try:
         # Migrações
@@ -1804,6 +1807,8 @@ def _normalize_phone(phone: str) -> str:
     - 'whatsapp:+556184081114' -> '+556184081114'
     - '+556184081114' -> '+556184081114'
     - '556184081114' -> '+556184081114'
+    - '+55 37 9....-....' -> '+5537991180401'
+    - '37...' (sem DDI) -> assume +55 e normaliza
     """
     if not phone:
         return ""
@@ -1811,10 +1816,61 @@ def _normalize_phone(phone: str) -> str:
     normalized = str(phone).replace("whatsapp:", "").strip()
     # Remove espaços e caracteres especiais (exceto +)
     normalized = normalized.replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
-    # Garante que comece com +
+    # Se não começa com + e não começa com 55, assume DDI brasileiro (55)
     if normalized and not normalized.startswith("+"):
+        # Se começa com dígitos mas não com 55, adiciona +55
+        if normalized[0].isdigit():
+            if not normalized.startswith("55"):
+                normalized = "55" + normalized
         normalized = "+" + normalized
     return normalized
+
+# -----------------------------
+# Blocklist de números
+# -----------------------------
+_BLOCKLIST_SET: Set[str] = set()
+
+def _load_blocklist():
+    """
+    Carrega a blocklist de números do ambiente e normaliza para E.164.
+    Executado uma vez no startup ou lazy-loaded.
+    """
+    global _BLOCKLIST_SET
+    if _BLOCKLIST_SET:
+        return  # Já carregado
+    
+    blocklist_env = os.getenv("WHATSAPP_BLOCKLIST_E164", "").strip()
+    if not blocklist_env:
+        _BLOCKLIST_SET = set()
+        return
+    
+    # Divide por vírgula e normaliza cada número
+    numbers = [n.strip() for n in blocklist_env.split(",") if n.strip()]
+    _BLOCKLIST_SET = {_normalize_phone(num) for num in numbers}
+    
+    logging.getLogger("uvicorn.error").info(
+        f"[BLOCKLIST] Carregados {len(_BLOCKLIST_SET)} números bloqueados"
+    )
+
+def is_blocked_number(from_e164: str) -> bool:
+    """
+    Verifica se um número está na blocklist.
+    
+    Args:
+        from_e164: Número no formato E.164 (ex: "+5537991180401")
+    
+    Returns:
+        True se o número estiver bloqueado, False caso contrário
+    """
+    if not _BLOCKLIST_SET:
+        _load_blocklist()
+    
+    if not from_e164:
+        return False
+    
+    # Normaliza o número para garantir formato consistente
+    normalized = _normalize_phone(from_e164)
+    return normalized in _BLOCKLIST_SET
 
 @app.head("/resources/{filename:path}")
 @app.get("/resources/{filename:path}")
@@ -2140,7 +2196,15 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
         # Converte para E.164: "5544999999999" => "+5544999999999"
         from_e164 = "+" + phone_digits if not phone_digits.startswith("+") else phone_digits
         
+        # Normaliza usando a função centralizada (garante formato consistente)
+        from_e164 = _normalize_phone(from_e164)
+        
         logger.info(f"[WEBHOOK-ZAPI] 📱 Phone extracted: {from_e164}")
+        
+        # ⚠️ BLOQUEIO ABSOLUTO: Verifica blocklist ANTES de qualquer processamento
+        if is_blocked_number(from_e164):
+            logger.info(f"[ZAPI][BLOCKED] Ignorado | from={from_e164} | reason=blocklist")
+            return {"ok": True, "ignored": "blocked_number"}
         
         # Extrai texto da mensagem - Z-API pode enviar em diferentes formatos
         body_text = ""

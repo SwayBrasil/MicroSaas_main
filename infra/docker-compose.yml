@@ -25,7 +25,13 @@ services:
       DB_URL: postgresql+psycopg2://saas:saas@db:5432/saas
       CORS_ALLOW_ORIGINS: http://localhost:3000,${PUBLIC_BASE_URL}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
-      # Twilio (se usar):
+      # WhatsApp Provider (zapi ou twilio)
+      WHATSAPP_PROVIDER: ${WHATSAPP_PROVIDER:-zapi}
+      # Z-API (padrão):
+      ZAPI_INSTANCE_ID: ${ZAPI_INSTANCE_ID}
+      ZAPI_TOKEN: ${ZAPI_TOKEN}
+      ZAPI_CLIENT_TOKEN: ${ZAPI_CLIENT_TOKEN}
+      # Twilio (opcional, se usar):
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID}
       TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN}
       TWILIO_FROM: ${TWILIO_FROM:-whatsapp:+14155238886}
@@ -33,6 +39,8 @@ services:
       ENABLE_TWILIO: ${ENABLE_TWILIO:-false}
       ENABLE_META: ${ENABLE_META:-false}
       INBOX_OWNER_EMAIL: ${INBOX_OWNER_EMAIL:-dev@local.com}
+      # Blocklist de números bloqueados (separados por vírgula, formato E.164)
+      WHATSAPP_BLOCKLIST_E164: ${WHATSAPP_BLOCKLIST_E164:-}
     depends_on:
       db:
         condition: service_healthy
