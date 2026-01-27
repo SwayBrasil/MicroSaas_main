@@ -1083,6 +1083,24 @@ export default function Chat() {
             : th
         )
       );
+      
+      // Força uma verificação após um pequeno delay para garantir sincronização
+      setTimeout(async () => {
+        try {
+          const updatedThreads = await listThreads();
+          const updatedThread = updatedThreads.find(x => String(x.id) === activeId);
+          if (updatedThread) {
+            const backendState = Boolean(updatedThread.human_takeover);
+            if (backendState !== next) {
+              // Se houver divergência, sincroniza com o backend
+              setTakeoverActive(backendState);
+              takeoverManuallyActivated.current = backendState;
+            }
+          }
+        } catch (e) {
+          // Silencioso - não é crítico
+        }
+      }, 500);
     } catch (e: any) {
       setErrorMsg(e?.message || "Falha ao alternar takeover.");
     }
@@ -1393,8 +1411,26 @@ export default function Chat() {
                     return "Nova conversa";
                   })()}
                 </div>
-                <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
-                  {takeoverActive ? "Modo humano ativo" : "Online"}
+                <div style={{ 
+                  fontSize: 11, 
+                  color: takeoverActive ? "#dc2626" : "var(--muted)", 
+                  marginTop: 2,
+                  fontWeight: takeoverActive ? 600 : 400,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 4,
+                }}>
+                  {takeoverActive ? (
+                    <>
+                      <span style={{ color: "#dc2626" }}>⚠️</span>
+                      <span>IA Desativada - Modo Humano</span>
+                    </>
+                  ) : (
+                    <>
+                      <span style={{ color: "#10b981" }}>●</span>
+                      <span>IA Online</span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -1438,25 +1474,39 @@ export default function Chat() {
                 alignItems: "center", 
                 gap: isMobile ? 4 : 8, 
                 cursor: "pointer", 
-                fontSize: isMobile ? 12 : 14 
+                fontSize: isMobile ? 12 : 14,
+                fontWeight: takeoverActive ? 600 : 400,
+                color: takeoverActive ? "#1e3a8a" : "var(--text)",
               }}>
                 <input
                   type="checkbox"
                   checked={takeoverActive}
                   onChange={(e) => toggleTakeover(e.target.checked)}
-                  style={{ width: isMobile ? 14 : 16, height: isMobile ? 14 : 16 }}
+                  style={{ 
+                    width: isMobile ? 16 : 18, 
+                    height: isMobile ? 16 : 18,
+                    cursor: "pointer",
+                    accentColor: "#1e3a8a",
+                  }}
                 />
-                <span>👤 {isMobile ? "Assumir" : "Assumir conversa"}</span>
+                <span style={{ 
+                  color: takeoverActive ? "#1e3a8a" : "var(--text)",
+                  fontWeight: takeoverActive ? 600 : 400,
+                }}>
+                  👤 {isMobile ? "Assumir" : "Assumir conversa"}
+                </span>
               </label>
 
               {takeoverActive && (
                 <span className="chip" style={{ 
-                  background: "#1e3a8a", 
+                  background: "#dc2626", 
                   color: "white", 
                   fontSize: isMobile ? 10 : 12,
                   padding: isMobile ? "2px 6px" : "4px 8px",
+                  fontWeight: 600,
+                  animation: "pulse 2s infinite",
                 }}>
-                  {isMobile ? "Humano" : "Modo humano ativo"}
+                  ⚠️ {isMobile ? "IA OFF" : "IA Desativada"}
                 </span>
               )}
             </div>
