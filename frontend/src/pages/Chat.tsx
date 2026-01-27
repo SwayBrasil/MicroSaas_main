@@ -762,10 +762,10 @@ export default function Chat() {
           setActiveId(String(firstThread.id));
           
           // IMPORTANTE: Sincroniza o estado de takeover do backend ao carregar a página
-          if (firstThread.human_takeover !== undefined) {
-            setTakeoverActive(firstThread.human_takeover);
-            takeoverManuallyActivated.current = firstThread.human_takeover;
-          }
+          // Garante que seja boolean explícito
+          const takeoverState = Boolean(firstThread.human_takeover);
+          setTakeoverActive(takeoverState);
+          takeoverManuallyActivated.current = takeoverState;
         }
 
         const CONC = 4;
@@ -796,33 +796,35 @@ export default function Chat() {
         setMessages(msgs as any);
         
         // IMPORTANTE: Sincroniza o estado de takeover com o backend
-        // Busca a thread nas threads já carregadas
-        let t = threads.find(x => String(x.id) === activeId);
-        
-        // Se não encontrou a thread nas threads carregadas, busca novamente do backend
-        // Isso garante que o estado de takeover seja sempre sincronizado após refresh
-        if (!t) {
-          try {
-            const updatedThreads = await listThreads();
-            t = updatedThreads.find(x => String(x.id) === activeId);
-            if (t) {
-              // Atualiza a thread na lista para manter sincronizado
-              setThreads((prev) => {
-                const exists = prev.find((th) => String(th.id) === activeId);
-                if (exists) {
-                  return prev.map((th) => String(th.id) === activeId ? t! : th);
-                } else {
-                  return [...prev, t!];
-                }
-              });
-            }
-          } catch (e) {
-            console.error("Erro ao buscar thread atualizada:", e);
+        // Sempre busca do backend para garantir estado atualizado após refresh
+        // Isso é crítico para manter o checkbox marcado após refresh da página
+        let t: Thread | undefined;
+        try {
+          // Busca threads atualizadas do backend para garantir estado correto
+          const updatedThreads = await listThreads();
+          t = updatedThreads.find(x => String(x.id) === activeId);
+          
+          if (t) {
+            // Atualiza a thread na lista para manter sincronizado
+            setThreads((prev) => {
+              const exists = prev.find((th) => String(th.id) === activeId);
+              if (exists) {
+                return prev.map((th) => String(th.id) === activeId ? t! : th);
+              } else {
+                return [...prev, t!];
+              }
+            });
           }
+        } catch (e) {
+          console.error("Erro ao buscar thread atualizada:", e);
+          // Fallback: tenta usar thread da lista local
+          t = threads.find(x => String(x.id) === activeId);
         }
         
         if (t) {
-          const takeoverState = t.human_takeover ?? false;
+          // IMPORTANTE: Usa o valor do backend, não undefined
+          // Garante que seja boolean explícito (true/false, nunca undefined)
+          const takeoverState = Boolean(t.human_takeover);
           setTakeoverActive(takeoverState);
           // Reseta o ref ao trocar de thread e sincroniza com o estado do backend
           takeoverManuallyActivated.current = takeoverState;
@@ -844,7 +846,7 @@ export default function Chat() {
         setLoadingMessages(false);
       }
     })();
-  }, [activeId, threads]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Polling de mensagens da ativa a cada 2s (merge) */
   useEffect(() => {
