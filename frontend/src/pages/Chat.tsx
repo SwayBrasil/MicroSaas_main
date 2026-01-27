@@ -755,7 +755,18 @@ export default function Chat() {
           return timeB - timeA; // Mais recente primeiro
         });
         setThreads(sorted);
-        if (sorted.length > 0) setActiveId(String(sorted[0].id));
+        
+        // Se há threads, define a primeira como ativa e sincroniza o takeover
+        if (sorted.length > 0) {
+          const firstThread = sorted[0];
+          setActiveId(String(firstThread.id));
+          
+          // IMPORTANTE: Sincroniza o estado de takeover do backend ao carregar a página
+          if (firstThread.human_takeover !== undefined) {
+            setTakeoverActive(firstThread.human_takeover);
+            takeoverManuallyActivated.current = firstThread.human_takeover;
+          }
+        }
 
         const CONC = 4;
         for (let i = 0; i < sorted.length; i += CONC) {
@@ -784,8 +795,32 @@ export default function Chat() {
         const msgs = await getMessages(Number(activeId));
         setMessages(msgs as any);
         
-        // Sincroniza o estado de takeover com o backend
-        const t = threads.find(x => String(x.id) === activeId);
+        // IMPORTANTE: Sincroniza o estado de takeover com o backend
+        // Busca a thread nas threads já carregadas
+        let t = threads.find(x => String(x.id) === activeId);
+        
+        // Se não encontrou a thread nas threads carregadas, busca novamente do backend
+        // Isso garante que o estado de takeover seja sempre sincronizado após refresh
+        if (!t) {
+          try {
+            const updatedThreads = await listThreads();
+            t = updatedThreads.find(x => String(x.id) === activeId);
+            if (t) {
+              // Atualiza a thread na lista para manter sincronizado
+              setThreads((prev) => {
+                const exists = prev.find((th) => String(th.id) === activeId);
+                if (exists) {
+                  return prev.map((th) => String(th.id) === activeId ? t! : th);
+                } else {
+                  return [...prev, t!];
+                }
+              });
+            }
+          } catch (e) {
+            console.error("Erro ao buscar thread atualizada:", e);
+          }
+        }
+        
         if (t) {
           const takeoverState = t.human_takeover ?? false;
           setTakeoverActive(takeoverState);
@@ -809,7 +844,7 @@ export default function Chat() {
         setLoadingMessages(false);
       }
     })();
-  }, [activeId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeId, threads]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Polling de mensagens da ativa a cada 2s (merge) */
   useEffect(() => {
