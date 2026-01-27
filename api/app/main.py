@@ -41,6 +41,8 @@ from .auth import create_token, verify_password, hash_password, get_current_user
 from .services.llm_service import run_llm
 from .providers import twilio as twilio_provider
 from .providers import meta as meta_provider
+from .providers import send_text as whatsapp_send_text, send_media as whatsapp_send_media
+from .providers.zapi import is_zapi_group_message
 from .realtime import hub
 
 # -----------------------------
@@ -231,6 +233,53 @@ def _fix_messages_is_human(db: Session) -> None:
             ) THEN
                 ALTER TABLE messages ALTER COLUMN is_human SET NOT NULL;
                 ALTER TABLE messages ALTER COLUMN is_human SET DEFAULT FALSE;
+            END IF;
+        END $$;
+    """))
+    db.commit()
+
+def _fix_messages_media_columns(db: Session) -> None:
+    """
+    Garante as colunas de mídia na tabela messages.
+    Idempotente: pode rodar várias vezes.
+    """
+    db.execute(text("""
+        DO $$
+        BEGIN
+            -- media_url
+            IF NOT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_name = 'messages' AND column_name = 'media_url'
+            ) THEN
+                ALTER TABLE messages ADD COLUMN media_url TEXT;
+            END IF;
+            
+            -- media_type
+            IF NOT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_name = 'messages' AND column_name = 'media_type'
+            ) THEN
+                ALTER TABLE messages ADD COLUMN media_type VARCHAR(32);
+            END IF;
+            
+            -- media_filename
+            IF NOT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_name = 'messages' AND column_name = 'media_filename'
+            ) THEN
+                ALTER TABLE messages ADD COLUMN media_filename VARCHAR(255);
+            END IF;
+            
+            -- media_mime_type
+            IF NOT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_name = 'messages' AND column_name = 'media_mime_type'
+            ) THEN
+                ALTER TABLE messages ADD COLUMN media_mime_type VARCHAR(128);
             END IF;
         END $$;
     """))
@@ -576,6 +625,7 @@ def seed_user_and_migrate():
         # Migrações
         _fix_threads_meta(db)
         _fix_messages_is_human(db)
+        _fix_messages_media_columns(db)  # Garante colunas de mídia em messages
         _fix_contacts_table(db)  # Garante que contacts tenha todas as colunas
         _update_existing_contacts(db)  # Atualiza contatos existentes
         
@@ -645,6 +695,16 @@ def debug_update_contacts_names(db: Session = Depends(get_db)):
     except Exception as e:
         db.rollback()
         raise HTTPException(500, f"update_failed: {e}")
+
+@app.get("/debug/fix-messages-media")
+def debug_fix_messages_media(db: Session = Depends(get_db)):
+    """Endpoint para executar migração de colunas de mídia em messages manualmente"""
+    try:
+        _fix_messages_media_columns(db)
+        return {"ok": True, "fixed": True, "message": "Colunas de mídia adicionadas com sucesso"}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(500, f"fix_failed: {e}")
 
 # -----------------------------
 # Auth
@@ -1119,6 +1179,448 @@ async def send_message(
     )
 
 # -----------------------------
+# Função reutilizável para processar mensagens WhatsApp
+# -----------------------------
+async def _process_incoming_whatsapp_message(
+    provider_name: str,
+    from_e164: str,
+    body_text: str,
+    medias: list[dict],
+    profile_name: str | None,
+    db: Session,
+    logger: logging.Logger
+) -> dict:
+    """
+    Processa mensagem recebida via WhatsApp (Twilio ou Z-API).
+    
+    Args:
+        provider_name: "TWILIO" ou "ZAPI" (para logs)
+        from_e164: Número normalizado no formato E.164 (+55...)
+        body_text: Texto da mensagem
+        medias: Lista de mídias [{"url": "...", "type": "audio|image|document", "filename": "...", "mime_type": "..."}]
+        profile_name: Nome do perfil do WhatsApp (opcional)
+        db: Sessão do banco de dados
+        logger: Logger para logs
+    
+    Returns:
+        {"status": "ok", "skipped_llm": bool}
+    """
+    from .models import Contact
+    
+    owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
+    owner = db.query(User).filter(User.email == owner_email).first()
+    if not owner:
+        owner = User(email=owner_email, password_hash=hash_password("Admin"))
+        db.add(owner)
+        db.commit()
+        db.refresh(owner)
+
+    # Busca thread existente - SEMPRE normaliza os números do banco para comparação
+    t = (
+        db.query(Thread)
+        .filter(Thread.user_id == owner.id, Thread.external_user_phone == from_e164)
+        .order_by(Thread.id.desc())
+        .first()
+    )
+    
+    # Se não encontrou, busca normalizando TODOS os números do banco
+    if not t:
+        logger.info(f"[WEBHOOK-{provider_name}] Buscando thread para número normalizado: '{from_e164}'")
+        all_threads = (
+            db.query(Thread)
+            .filter(Thread.user_id == owner.id, Thread.external_user_phone.isnot(None))
+            .all()
+        )
+        
+        for thread in all_threads:
+            if not thread.external_user_phone:
+                continue
+            normalized_db_phone = _normalize_phone(thread.external_user_phone)
+            
+            if normalized_db_phone == from_e164:
+                logger.info(f"[WEBHOOK-{provider_name}] ✅ Thread encontrada! ID={thread.id}")
+                t = thread
+                if thread.external_user_phone != from_e164:
+                    thread.external_user_phone = from_e164
+                    db.commit()
+                    db.refresh(thread)
+                break
+        
+        if not t:
+            # Última tentativa: busca em TODAS as threads
+            all_threads_global = (
+                db.query(Thread)
+                .filter(Thread.external_user_phone.isnot(None))
+                .all()
+            )
+            matching_threads = []
+            for thread in all_threads_global:
+                if thread.external_user_phone and _normalize_phone(thread.external_user_phone) == from_e164:
+                    matching_threads.append(thread)
+            
+            if matching_threads:
+                matching_threads.sort(key=lambda x: x.id, reverse=True)
+                t = matching_threads[0]
+                
+                if t.user_id != owner.id:
+                    t.user_id = owner.id
+                
+                if t.external_user_phone != from_e164:
+                    t.external_user_phone = from_e164
+                
+                db.commit()
+                db.refresh(t)
+    
+    # Prepara metadata
+    meta_data = {}
+    if profile_name:
+        meta_data["name"] = profile_name
+        meta_data["profile_name"] = profile_name
+    if from_e164:
+        meta_data["wa_id"] = from_e164
+        meta_data["phone"] = from_e164
+    
+    if not t:
+        title = profile_name if profile_name else f"WhatsApp {from_e164[-4:]}"
+        logger.warning(f"[WEBHOOK-{provider_name}] ⚠️ Criando NOVA thread: título='{title}', número='{from_e164}'")
+        t = Thread(
+            user_id=owner.id, 
+            title=title, 
+            external_user_phone=from_e164,
+            meta=meta_data if meta_data else None
+        )
+        db.add(t)
+        db.commit()
+        db.refresh(t)
+    else:
+        if profile_name:
+            import json
+            current_meta = {}
+            if t.meta:
+                if isinstance(t.meta, dict):
+                    current_meta = t.meta.copy()
+                elif isinstance(t.meta, str):
+                    try:
+                        current_meta = json.loads(t.meta)
+                    except:
+                        pass
+            
+            current_meta.update(meta_data)
+            t.meta = current_meta
+            
+            if t.title.startswith("WhatsApp"):
+                t.title = profile_name
+            
+            db.commit()
+            db.refresh(t)
+    
+    # Atualiza ou cria contato
+    contact = db.query(Contact).filter(Contact.thread_id == t.id).first()
+    if contact:
+        if profile_name and (not contact.name or contact.name.startswith("WhatsApp") or contact.name.startswith("Contato ")):
+            contact.name = profile_name
+            db.commit()
+    elif profile_name:
+        contact = Contact(
+            thread_id=t.id,
+            user_id=owner.id,
+            phone=from_e164,
+            name=profile_name,
+        )
+        db.add(contact)
+        db.commit()
+
+    # Processa mídia se houver
+    media_context = ""
+    first_media = medias[0] if medias else None
+    
+    if medias:
+        processing_msg = "📎 Recebi sua mídia. Estou analisando, um minuto..."
+        try:
+            await asyncio.to_thread(whatsapp_send_text, from_e164, processing_msg, "BOT")
+            logger.info(f"[WEBHOOK-{provider_name}] Sent processing message to {from_e164}")
+        except Exception as e:
+            logger.error(f"[WEBHOOK-{provider_name}] Error sending processing message: {str(e)}")
+        
+        from .services import media_processor
+        
+        for i, media in enumerate(medias):
+            media_url = media.get("url")
+            media_type = media.get("type", "document")
+            filename = media.get("filename")
+            mime_type = media.get("mime_type")
+            
+            if not media_url:
+                continue
+            
+            logger.info(f"[WEBHOOK-{provider_name}] Processing media {i+1}/{len(medias)}: {mime_type}")
+            
+            result = await media_processor.process_media(
+                media_url=media_url,
+                media_type=media_type,
+                filename=filename,
+                mime_type=mime_type
+            )
+            
+            if result["success"]:
+                if media_type == "audio":
+                    media_context += f"\n[Áudio transcrito]: {result['content']}\n"
+                elif media_type == "image":
+                    media_context += f"\n[Descrição da imagem]: {result['content']}\n"
+                else:
+                    media_context += f"\n[Conteúdo do documento]: {result['content']}\n"
+            else:
+                media_context += f"\n[Erro ao processar mídia {i+1}]: {result.get('error', 'Erro desconhecido')}\n"
+                logger.error(f"[WEBHOOK-{provider_name}] Error processing media: {result.get('error')}")
+    
+    # Combina texto com contexto da mídia
+    full_content = body_text
+    if media_context:
+        full_content = f"{body_text}\n{media_context}".strip()
+        if not body_text:
+            full_content = media_context.strip()
+    
+    # Cria mensagem
+    m_user = Message(
+        thread_id=t.id,
+        role="user",
+        content=full_content,
+        media_url=first_media.get("url") if first_media else None,
+        media_type=first_media.get("type") if first_media else None,
+        media_filename=first_media.get("filename") if first_media else None,
+        media_mime_type=first_media.get("mime_type") if first_media else None
+    )
+    db.add(m_user)
+    db.commit()
+    db.refresh(m_user)
+
+    await _broadcast(
+        t.id,
+        {"type": "message.created", "message": {"id": m_user.id, "role": "user", "content": full_content}},
+    )
+
+    if getattr(t, "human_takeover", False):
+        logger.info(f"[WEBHOOK-{provider_name}] Thread {t.id} in human takeover, skipping LLM")
+        return {"status": "ok", "skipped_llm": True}
+
+    hist = [
+        {"role": m.role, "content": m.content}
+        for m in db.query(Message).filter(Message.thread_id == t.id).order_by(Message.id.asc()).all()
+    ]
+    logger.info(f"[WEBHOOK-{provider_name}] Processing LLM for thread {t.id}, history length: {len(hist)}")
+
+    await _broadcast(t.id, {"type": "assistant.typing.start"})
+    try:
+        reply = await run_llm(full_content, thread_history=hist, takeover=False)
+        logger.info(f"[WEBHOOK-{provider_name}] LLM reply generated, length: {len(reply)} chars")
+        
+        # Detecta catálogos
+        import re
+        catalog_pattern = r'\[ENVIAR_CATALOGO\s*:\s*(agendas_femininas|agendas|femininas|velas_aromatizadores|velas|aromatizadores)\s*\]'
+        catalog_matches = re.findall(catalog_pattern, reply, re.IGNORECASE)
+        
+        if catalog_matches:
+            normalized = []
+            for match in catalog_matches:
+                match_lower = match.lower()
+                if any(x in match_lower for x in ['vela', 'aromatizador', 'aroma']):
+                    normalized.append("velas_aromatizadores")
+                else:
+                    normalized.append("agendas_femininas")
+            catalog_matches = list(set(normalized))
+        
+        # Fallback: detecta palavras-chave
+        if not catalog_matches:
+            user_message_lower = full_content.lower()
+            catalog_keywords_agendas = [
+                "catalogo", "catálogo", "pdf", "agenda", "agendas", "feminina", "femininas",
+                "modelo", "modelos", "capa", "capas"
+            ]
+            catalog_keywords_velas = [
+                "vela", "velas", "aromatizador", "aromatizadores", "aroma"
+            ]
+            
+            has_agendas_request = any(keyword in user_message_lower for keyword in catalog_keywords_agendas)
+            has_velas_request = any(keyword in user_message_lower for keyword in catalog_keywords_velas)
+            
+            if has_velas_request:
+                catalog_matches = ["velas_aromatizadores"]
+            elif has_agendas_request:
+                catalog_matches = ["agendas_femininas"]
+            else:
+                generic_keywords = ["ver o", "quero ver", "pode me mandar", "enviar", "mandar", "quero o", "manda", "envia"]
+                has_generic_request = any(keyword in user_message_lower for keyword in generic_keywords)
+                if has_generic_request:
+                    catalog_matches = ["agendas_femininas"]
+        
+        # Remove marcador da resposta
+        reply = re.sub(catalog_pattern, '', reply).strip()
+        
+        catalogs_sent = False
+        
+        # Envia catálogos se detectados
+        if catalog_matches:
+            logger.info(f"[WEBHOOK-{provider_name}] 🎯 CATALOGO DETECTADO! Enviando {len(catalog_matches)} catálogo(s)")
+            public_url = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000")
+            
+            for catalog_name in catalog_matches:
+                try:
+                    catalog_files = {
+                        "agendas_femininas": {
+                            "pdf": "Catalogo agendas femininas.pdf",
+                            "image": "modelos-de-pagina.jpeg"
+                        },
+                        "velas_aromatizadores": {
+                            "pdf": "Catálogo velas e aromatizadores.pdf",
+                            "image": None
+                        }
+                    }
+                    
+                    normalized_catalog_name = None
+                    catalog_name_lower = catalog_name.lower()
+                    if "agenda" in catalog_name_lower or "feminina" in catalog_name_lower:
+                        normalized_catalog_name = "agendas_femininas"
+                    elif "vela" in catalog_name_lower or "aromatizador" in catalog_name_lower:
+                        normalized_catalog_name = "velas_aromatizadores"
+                    else:
+                        normalized_catalog_name = "agendas_femininas"
+                    
+                    if normalized_catalog_name in catalog_files:
+                        files = catalog_files[normalized_catalog_name]
+                        
+                        # Envia PDF
+                        if "pdf" in files:
+                            from urllib.parse import quote
+                            from pathlib import Path
+                            
+                            pdf_filename = files['pdf']
+                            pdf_url = f"{public_url}/resources/{quote(pdf_filename)}"
+                            
+                            resources_dir = Path(__file__).parent / "resources" / "catalogos"
+                            pdf_path = resources_dir / pdf_filename
+                            pdf_size_mb = 0
+                            if pdf_path.exists():
+                                pdf_size_mb = pdf_path.stat().st_size / (1024 * 1024)
+                            
+                            if pdf_size_mb > 15:
+                                logger.warning(f"[WEBHOOK-{provider_name}] ⚠️ PDF muito grande ({pdf_size_mb:.2f} MB). Enviando link.")
+                                try:
+                                    pdf_info_msg = f"📄 O catálogo completo em PDF ({pdf_size_mb:.1f} MB) está disponível no link abaixo:\n\n{pdf_url}\n\n💡 Você pode baixar e visualizar pelo link acima! 📱✨"
+                                    await asyncio.to_thread(whatsapp_send_text, from_e164, pdf_info_msg, "BOT")
+                                    await asyncio.sleep(2)
+                                except Exception as link_error:
+                                    logger.error(f"[WEBHOOK-{provider_name}] Erro ao enviar link do PDF: {str(link_error)}")
+                            else:
+                                try:
+                                    await asyncio.to_thread(whatsapp_send_media, from_e164, pdf_url, "document", "BOT")
+                                    await asyncio.sleep(3)
+                                except Exception as e:
+                                    logger.error(f"[WEBHOOK-{provider_name}] ❌ Erro ao enviar PDF: {str(e)}")
+                                    try:
+                                        pdf_info_msg = f"📄 O catálogo completo em PDF está disponível no link:\n{pdf_url}\n\nVocê pode baixar e visualizar pelo link acima! 📱✨"
+                                        await asyncio.to_thread(whatsapp_send_text, from_e164, pdf_info_msg, "BOT")
+                                        await asyncio.sleep(2)
+                                    except:
+                                        pass
+                        
+                        # Envia imagem
+                        if "image" in files and files.get("image"):
+                            from urllib.parse import quote
+                            
+                            img_filename = files['image']
+                            img_url = f"{public_url}/resources/{quote(img_filename)}"
+                            
+                            try:
+                                await asyncio.to_thread(whatsapp_send_media, from_e164, img_url, "image", "BOT")
+                            except Exception as e:
+                                logger.error(f"[WEBHOOK-{provider_name}] ❌ Erro ao enviar imagem: {str(e)}")
+                    
+                    catalogs_sent = True
+                except Exception as e:
+                    logger.error(f"[WEBHOOK-{provider_name}] Erro ao enviar catálogo {catalog_name}: {str(e)}")
+        
+        # Remove frases de erro se catálogos foram enviados
+        if catalogs_sent:
+            error_phrases = [
+                r"Desculpa pela (inconveniência|confusão), mas (estou com dificuldades|não estou conseguindo|parece que não estou conseguindo) (para )?acessar (os )?catálogos?.*?\n",
+                r"não (estou )?conseguindo (acessar|enviar) (os )?catálogos?.*?\n",
+                r"dificuldades (para )?acessar (os )?catálogos?.*?\n",
+                r"não consegui (acessar|enviar) (os )?catálogos?.*?\n",
+                r"Desculpa pela (inconveniência|confusão), mas.*?não estou conseguindo.*?catálogos?.*?\n",
+                r"parece que não estou conseguindo.*?catálogos?.*?\n",
+                r"Enquanto isso, posso te ajudar.*?\n",
+            ]
+            for phrase in error_phrases:
+                reply = re.sub(phrase, '', reply, flags=re.IGNORECASE | re.DOTALL)
+            
+            lines = reply.split('\n')
+            filtered_lines = []
+            skip_until_list = False
+            
+            for line in lines:
+                line_lower = line.lower().strip()
+                if any(phrase in line_lower for phrase in [
+                    'desculpa pela', 'não estou conseguindo', 'dificuldades para acessar', 
+                    'não consegui acessar', 'parece que não estou conseguindo',
+                    'enquanto isso, posso te ajudar'
+                ]):
+                    skip_until_list = True
+                    continue
+                
+                if line.strip().startswith(('-', '•', '*')) or (line.strip() and line.strip()[0].isdigit()):
+                    skip_until_list = False
+                    filtered_lines.append(line)
+                elif not skip_until_list:
+                    filtered_lines.append(line)
+            
+            reply = '\n'.join(filtered_lines)
+            reply = re.sub(r'\n\s*\n+', '\n\n', reply).strip()
+        
+    except Exception as e:
+        logger.error(f"[WEBHOOK-{provider_name}] Error generating LLM reply: {str(e)}", exc_info=True)
+        reply = "Desculpe, ocorreu um erro ao processar sua mensagem. Por favor, tente novamente."
+    
+    await _broadcast(t.id, {"type": "assistant.typing.stop"})
+
+    m_assist = Message(thread_id=t.id, role="assistant", content=reply)
+    db.add(m_assist)
+    db.commit()
+    db.refresh(m_assist)
+
+    await _broadcast(
+        t.id,
+        {"type": "message.created", "message": {"id": m_assist.id, "role": "assistant", "content": reply}},
+    )
+
+    # Envia resposta final
+    if not reply or not reply.strip():
+        logger.warning(f"[WEBHOOK-{provider_name}] Reply is empty, skipping send")
+        return {"status": "ok", "skipped": "empty_reply"}
+    
+    if not from_e164 or not from_e164.strip():
+        logger.error(f"[WEBHOOK-{provider_name}] No phone number to send to")
+        return {"status": "error", "message": "No phone number"}
+    
+    phone_to_send = from_e164.strip()
+    if not phone_to_send.startswith("+"):
+        phone_to_send = "+" + phone_to_send.lstrip("+")
+    
+    try:
+        logger.info(f"[WEBHOOK-{provider_name}] Sending reply to {phone_to_send}: {reply[:50]}...")
+        await asyncio.to_thread(whatsapp_send_text, phone_to_send, reply, "BOT")
+        logger.info(f"[WEBHOOK-{provider_name}] ✅ Message sent successfully")
+    except Exception as e:
+        logger.error(f"[WEBHOOK-{provider_name}] ❌ Error sending reply: {str(e)}", exc_info=True)
+        try:
+            error_msg = "Desculpe, houve um problema técnico. Nossa equipe foi notificada."
+            await asyncio.to_thread(whatsapp_send_text, phone_to_send, error_msg, "BOT")
+        except:
+            logger.error(f"[WEBHOOK-{provider_name}] Failed to send error message too")
+    
+    return {"status": "ok"}
+
+
+# -----------------------------
 # Webhooks WhatsApp - Meta
 # -----------------------------
 @app.get("/webhooks/meta")
@@ -1509,7 +2011,6 @@ async def proxy_media(
 
 @app.post("/webhooks/twilio")
 async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
-    import logging
     logger = logging.getLogger(__name__)
     logger.info("[WEBHOOK-TWILIO] Received POST request")
     
@@ -1521,7 +2022,6 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
         
         # Detecta mídia (Twilio envia NumMedia quando há anexos)
         num_media = int(form.get("NumMedia", "0") or "0")
-        has_media = num_media > 0
         
         logger.info(f"[WEBHOOK-TWILIO] Message from {from_}: {body[:100]}, Media: {num_media}")
         
@@ -1529,179 +2029,9 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
         profile_name = form.get("ProfileName") or form.get("Profile Name") or None
         if profile_name:
             logger.info(f"[WEBHOOK-TWILIO] Profile name: {profile_name}")
-    except Exception as e:
-        logger.error(f"[WEBHOOK-TWILIO] Error parsing webhook: {str(e)}", exc_info=True)
-        return {"status": "error", "message": str(e)}
-
-    owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
-    owner = db.query(User).filter(User.email == owner_email).first()
-    if not owner:
-        owner = User(email=owner_email, password_hash=hash_password("Admin"))
-        db.add(owner)
-        db.commit()
-        db.refresh(owner)
-
-    # Busca thread existente - SEMPRE normaliza os números do banco para comparação
-    # Busca por número exato primeiro (caso já esteja normalizado)
-    t = (
-        db.query(Thread)
-        .filter(Thread.user_id == owner.id, Thread.external_user_phone == from_)
-        .order_by(Thread.id.desc())
-        .first()
-    )
-    
-    # Se não encontrou, busca normalizando TODOS os números do banco
-    if not t:
-        logger.info(f"[WEBHOOK-TWILIO] Buscando thread para número normalizado: '{from_}' (original: '{from_raw}')")
-        all_threads = (
-            db.query(Thread)
-            .filter(Thread.user_id == owner.id, Thread.external_user_phone.isnot(None))
-            .all()
-        )
-        logger.info(f"[WEBHOOK-TWILIO] Encontradas {len(all_threads)} threads do usuário {owner.id} com telefone")
         
-        for thread in all_threads:
-            if not thread.external_user_phone:
-                continue
-            normalized_db_phone = _normalize_phone(thread.external_user_phone)
-            logger.debug(f"[WEBHOOK-TWILIO] Comparando: DB='{thread.external_user_phone}' (normalizado: '{normalized_db_phone}') vs incoming='{from_}'")
-            
-            if normalized_db_phone == from_:
-                logger.info(f"[WEBHOOK-TWILIO] ✅ Thread encontrada! ID={thread.id}, número DB='{thread.external_user_phone}' (normalizado: '{normalized_db_phone}')")
-                t = thread
-                # Atualiza o número no banco para o formato normalizado (se diferente)
-                if thread.external_user_phone != from_:
-                    logger.info(f"[WEBHOOK-TWILIO] Atualizando número no banco de '{thread.external_user_phone}' para '{from_}'")
-                    thread.external_user_phone = from_
-                    db.commit()
-                    db.refresh(thread)
-                break
-        
-        if not t:
-            logger.warning(f"[WEBHOOK-TWILIO] ⚠️ Nenhuma thread encontrada para número '{from_}' (normalizado de '{from_raw}').")
-            # Última tentativa: busca em TODAS as threads (caso tenha havido migração de usuário)
-            logger.info(f"[WEBHOOK-TWILIO] Buscando em TODAS as threads (última tentativa)...")
-            all_threads_global = (
-                db.query(Thread)
-                .filter(Thread.external_user_phone.isnot(None))
-                .all()
-            )
-            # Coleta todas as threads com o mesmo número (pode haver duplicatas)
-            matching_threads = []
-            for thread in all_threads_global:
-                if thread.external_user_phone and _normalize_phone(thread.external_user_phone) == from_:
-                    matching_threads.append(thread)
-            
-            if matching_threads:
-                # Se houver múltiplas, usa a mais recente (maior ID)
-                matching_threads.sort(key=lambda x: x.id, reverse=True)
-                t = matching_threads[0]
-                
-                # Migra para o usuário correto se necessário
-                if t.user_id != owner.id:
-                    logger.warning(f"[WEBHOOK-TWILIO] ⚠️ Thread encontrada em OUTRO usuário! ID={t.id}, user_id={t.user_id}, migrando para user_id={owner.id}")
-                    t.user_id = owner.id
-                
-                # Normaliza o número se necessário
-                if t.external_user_phone != from_:
-                    logger.info(f"[WEBHOOK-TWILIO] Atualizando número no banco de '{t.external_user_phone}' para '{from_}'")
-                    t.external_user_phone = from_
-                
-                # Se houver threads duplicadas, marca as outras para possível limpeza futura
-                if len(matching_threads) > 1:
-                    logger.warning(f"[WEBHOOK-TWILIO] ⚠️ Encontradas {len(matching_threads)} threads duplicadas para número '{from_}'. Usando thread ID={t.id} (mais recente).")
-                    for dup_thread in matching_threads[1:]:
-                        logger.warning(f"[WEBHOOK-TWILIO] ⚠️ Thread duplicada ID={dup_thread.id} será ignorada (mensagens devem ir para thread {t.id})")
-                
-                db.commit()
-                db.refresh(t)
-    else:
-        logger.info(f"[WEBHOOK-TWILIO] ✅ Thread encontrada por busca exata: ID={t.id}, número='{from_}'")
-    
-    # Prepara o metadata com o nome do perfil se disponível
-    meta_data = {}
-    if profile_name:
-        meta_data["name"] = profile_name
-        meta_data["profile_name"] = profile_name
-    if from_:
-        meta_data["wa_id"] = from_
-        meta_data["phone"] = from_
-    
-    if not t:
-        # Usa o nome do perfil se disponível, senão usa o padrão
-        title = profile_name if profile_name else f"WhatsApp {from_[-4:]}"
-        logger.warning(f"[WEBHOOK-TWILIO] ⚠️⚠️⚠️ Criando NOVA thread: título='{title}', número='{from_}' (normalizado de '{from_raw}')")
-        t = Thread(
-            user_id=owner.id, 
-            title=title, 
-            external_user_phone=from_,
-            meta=meta_data if meta_data else None
-        )
-        db.add(t)
-        db.commit()
-        db.refresh(t)
-        logger.warning(f"[WEBHOOK-TWILIO] ⚠️⚠️⚠️ Nova thread criada: ID={t.id}")
-    else:
-        # Atualiza o metadata e título se tiver nome do perfil
-        if profile_name:
-            import json
-            current_meta = {}
-            if t.meta:
-                if isinstance(t.meta, dict):
-                    current_meta = t.meta.copy()
-                elif isinstance(t.meta, str):
-                    try:
-                        current_meta = json.loads(t.meta)
-                    except:
-                        pass
-            
-            current_meta.update(meta_data)
-            t.meta = current_meta
-            
-            # Atualiza o título se ainda for genérico
-            if t.title.startswith("WhatsApp"):
-                t.title = profile_name
-            
-            db.commit()
-            db.refresh(t)
-    
-    # Atualiza ou cria o contato com o nome do perfil
-    from .models import Contact
-    contact = db.query(Contact).filter(Contact.thread_id == t.id).first()
-    if contact:
-        if profile_name and (not contact.name or contact.name.startswith("WhatsApp") or contact.name.startswith("Contato ")):
-            contact.name = profile_name
-            db.commit()
-    elif profile_name:
-        # Cria o contato com o nome do perfil
-        contact = Contact(
-            thread_id=t.id,
-            user_id=owner.id,
-            phone=from_,
-            name=profile_name,
-        )
-        db.add(contact)
-        db.commit()
-
-    # Processa mídia se houver
-    media_context = ""
-    first_media_url = None
-    first_media_type = None
-    first_media_filename = None
-    first_media_mime_type = None
-    
-    if has_media:
-        # Envia resposta imediata "Estou processando..."
-        processing_msg = "📎 Recebi sua mídia. Estou analisando, um minuto..."
-        try:
-            await asyncio.to_thread(twilio_provider.send_text, from_, processing_msg, "BOT")
-            logger.info(f"[WEBHOOK-TWILIO] Sent processing message to {from_}")
-        except Exception as e:
-            logger.error(f"[WEBHOOK-TWILIO] Error sending processing message: {str(e)}")
-        
-        # Processa cada mídia recebida
-        from .services import media_processor
-        
+        # Prepara lista de mídias
+        medias = []
         for i in range(num_media):
             media_url = form.get(f"MediaUrl{i}")
             content_type = form.get(f"MediaContentType{i}")
@@ -1709,14 +2039,6 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
             
             if not media_url:
                 continue
-            
-            # Armazena dados da primeira mídia para salvar na mensagem
-            if i == 0:
-                first_media_url = media_url
-                first_media_filename = filename
-                first_media_mime_type = content_type
-            
-            logger.info(f"[WEBHOOK-TWILIO] Processing media {i+1}/{num_media}: {content_type}")
             
             # Determina tipo de mídia
             if content_type and content_type.startswith("audio/"):
@@ -1726,374 +2048,222 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
             else:
                 media_type = "document"
             
-            # Armazena tipo da primeira mídia
-            if i == 0:
-                first_media_type = media_type
-            
-            # Processa mídia
-            result = await media_processor.process_media(
-                media_url=media_url,
-                media_type=media_type,
-                filename=filename,
-                mime_type=content_type
-            )
-            
-            if result["success"]:
-                if media_type == "audio":
-                    # Formato que a IA entenderá como transcrição direta
-                    media_context += f"\n[Áudio transcrito]: {result['content']}\n"
-                elif media_type == "image":
-                    # Formato que a IA entenderá como descrição visual direta
-                    media_context += f"\n[Descrição da imagem]: {result['content']}\n"
-                else:
-                    # Formato que a IA entenderá como conteúdo do documento
-                    media_context += f"\n[Conteúdo do documento]: {result['content']}\n"
-            else:
-                media_context += f"\n[Erro ao processar mídia {i+1}]: {result.get('error', 'Erro desconhecido')}\n"
-                logger.error(f"[WEBHOOK-TWILIO] Error processing media: {result.get('error')}")
-    
-    # Combina texto da mensagem com contexto da mídia
-    full_content = body
-    if media_context:
-        full_content = f"{body}\n{media_context}".strip()
-        if not body:
-            full_content = media_context.strip()
-    
-    # Cria mensagem com dados de mídia se houver
-    m_user = Message(
-        thread_id=t.id,
-        role="user",
-        content=full_content,
-        media_url=first_media_url,
-        media_type=first_media_type,
-        media_filename=first_media_filename,
-        media_mime_type=first_media_mime_type
-    )
-    db.add(m_user)
-    db.commit()
-    db.refresh(m_user)
-
-    await _broadcast(
-        t.id,
-        {"type": "message.created", "message": {"id": m_user.id, "role": "user", "content": full_content}},
-    )
-
-    if getattr(t, "human_takeover", False):
-        logger.info(f"[WEBHOOK-TWILIO] Thread {t.id} in human takeover, skipping LLM")
-        return {"status": "ok", "skipped_llm": True}
-
-    hist = [
-        {"role": m.role, "content": m.content}
-        for m in db.query(Message).filter(Message.thread_id == t.id).order_by(Message.id.asc()).all()
-    ]
-    logger.info(f"[WEBHOOK-TWILIO] Processing LLM for thread {t.id}, history length: {len(hist)}")
-
-    await _broadcast(t.id, {"type": "assistant.typing.start"})
-    try:
-        reply = await run_llm(full_content, thread_history=hist, takeover=False)
-        logger.info(f"[WEBHOOK-TWILIO] LLM reply generated (full): {reply}")
-        logger.info(f"[WEBHOOK-TWILIO] LLM reply length: {len(reply)} chars")
+            medias.append({
+                "url": media_url,
+                "type": media_type,
+                "filename": filename,
+                "mime_type": content_type
+            })
         
-        # Detecta se a IA quer enviar um catálogo
-        import re
-        # Padrão expandido para detectar ambos os catálogos
-        catalog_pattern = r'\[ENVIAR_CATALOGO\s*:\s*(agendas_femininas|agendas|femininas|velas_aromatizadores|velas|aromatizadores)\s*\]'
-        catalog_matches = re.findall(catalog_pattern, reply, re.IGNORECASE)
-        logger.info(f"[WEBHOOK-TWILIO] Catalog pattern search: found {len(catalog_matches)} matches: {catalog_matches}")
-        
-        # Normaliza os matches para os nomes corretos
-        if catalog_matches:
-            normalized = []
-            for match in catalog_matches:
-                match_lower = match.lower()
-                if any(x in match_lower for x in ['vela', 'aromatizador', 'aroma']):
-                    normalized.append("velas_aromatizadores")
-                else:
-                    normalized.append("agendas_femininas")
-            catalog_matches = list(set(normalized))  # Remove duplicatas
-            logger.info(f"[WEBHOOK-TWILIO] Normalized catalog matches: {catalog_matches}")
-        
-        # Fallback: Se o usuário pediu explicitamente o catálogo/PDF, envia automaticamente
-        if not catalog_matches:
-            user_message_lower = full_content.lower()
-            catalog_keywords_agendas = [
-                "catalogo", "catálogo", "pdf", "agenda", "agendas", "feminina", "femininas",
-                "modelo", "modelos", "capa", "capas"
-            ]
-            catalog_keywords_velas = [
-                "vela", "velas", "aromatizador", "aromatizadores", "aroma"
-            ]
-            
-            has_agendas_request = any(keyword in user_message_lower for keyword in catalog_keywords_agendas)
-            has_velas_request = any(keyword in user_message_lower for keyword in catalog_keywords_velas)
-            
-            if has_velas_request:
-                logger.info(f"[WEBHOOK-TWILIO] 🔍 Fallback: User requested velas catalog. Auto-detecting 'velas_aromatizadores'.")
-                catalog_matches = ["velas_aromatizadores"]
-            elif has_agendas_request:
-                logger.info(f"[WEBHOOK-TWILIO] 🔍 Fallback: User requested catalog. Auto-detecting 'agendas_femininas'.")
-                catalog_matches = ["agendas_femininas"]  # Default para agendas femininas
-            else:
-                # Verifica palavras genéricas de pedido
-                generic_keywords = ["ver o", "quero ver", "pode me mandar", "enviar", "mandar", "quero o", "manda", "envia"]
-                has_generic_request = any(keyword in user_message_lower for keyword in generic_keywords)
-                if has_generic_request:
-                    logger.info(f"[WEBHOOK-TWILIO] 🔍 Fallback: Generic catalog request. Defaulting to 'agendas_femininas'.")
-                    catalog_matches = ["agendas_femininas"]
-        
-        # Remove o marcador da resposta
-        reply = re.sub(catalog_pattern, '', reply).strip()
-        logger.info(f"[WEBHOOK-TWILIO] Reply after removing markers: {reply[:200]}...")
-        
-        # Flag para indicar se catálogos foram enviados
-        catalogs_sent = False
-        
-        # Envia catálogos se detectados
-        if catalog_matches:
-            logger.info(f"[WEBHOOK-TWILIO] 🎯 CATALOGO DETECTADO! Enviando {len(catalog_matches)} catálogo(s): {catalog_matches}")
-            public_url = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000")
-            for catalog_name in catalog_matches:
-                try:
-                    # Mapeamento de nomes de catálogos para arquivos reais
-                    catalog_files = {
-                        "agendas_femininas": {
-                            "pdf": "Catalogo agendas femininas.pdf",
-                            "image": "modelos-de-pagina.jpeg"
-                        },
-                        "velas_aromatizadores": {
-                            "pdf": "Catálogo velas e aromatizadores.pdf",
-                            "image": None  # Sem imagem específica para este catálogo
-                        }
-                    }
-                    
-                    # Normaliza o nome do catálogo baseado no que foi detectado
-                    normalized_catalog_name = None
-                    catalog_name_lower = catalog_name.lower()
-                    if "agenda" in catalog_name_lower or "feminina" in catalog_name_lower:
-                        normalized_catalog_name = "agendas_femininas"
-                    elif "vela" in catalog_name_lower or "aromatizador" in catalog_name_lower:
-                        normalized_catalog_name = "velas_aromatizadores"
-                    else:
-                        # Default para agendas_femininas se não reconhecer
-                        normalized_catalog_name = "agendas_femininas"
-                    
-                    logger.info(f"[WEBHOOK-TWILIO] Catalog name: '{catalog_name}' -> normalized to: '{normalized_catalog_name}'")
-                    
-                    if normalized_catalog_name in catalog_files:
-                        files = catalog_files[normalized_catalog_name]
-                        logger.info(f"[WEBHOOK-TWILIO] Files to send: PDF={files.get('pdf')}, Image={files.get('image')}")
-                        
-                        # Envia PDF primeiro (pode falhar se muito grande ou Twilio não aceitar)
-                        pdf_sent = False
-                        pdf_sid = None
-                        if "pdf" in files:
-                            from urllib.parse import quote
-                            import httpx
-                            from pathlib import Path
-                            
-                            pdf_filename = files['pdf']
-                            pdf_url = f"{public_url}/resources/{quote(pdf_filename)}"
-                            
-                            # Verifica o tamanho do arquivo
-                            resources_dir = Path(__file__).parent / "resources" / "catalogos"
-                            pdf_path = resources_dir / pdf_filename
-                            pdf_size_mb = 0
-                            if pdf_path.exists():
-                                pdf_size_mb = pdf_path.stat().st_size / (1024 * 1024)
-                                logger.info(f"[WEBHOOK-TWILIO] 📄 Tamanho do PDF: {pdf_size_mb:.2f} MB")
-                            
-                            # WhatsApp tem limite de 16MB para documentos
-                            # Se o PDF for maior que 15MB, envia apenas o link
-                            if pdf_size_mb > 15:
-                                logger.warning(f"[WEBHOOK-TWILIO] ⚠️ PDF muito grande ({pdf_size_mb:.2f} MB > 15 MB). WhatsApp não aceita. Enviando link direto.")
-                                try:
-                                    pdf_info_msg = f"📄 O catálogo completo em PDF ({pdf_size_mb:.1f} MB) está disponível no link abaixo:\n\n{pdf_url}\n\n💡 Você pode baixar e visualizar pelo link acima! 📱✨"
-                                    await asyncio.to_thread(twilio_provider.send_text, from_, pdf_info_msg, "BOT")
-                                    logger.info(f"[WEBHOOK-TWILIO] ✅ Enviada mensagem com link do PDF (arquivo muito grande)")
-                                    await asyncio.sleep(2)
-                                except Exception as link_error:
-                                    logger.error(f"[WEBHOOK-TWILIO] Erro ao enviar link do PDF: {str(link_error)}")
-                            else:
-                                # Tenta enviar o PDF normalmente
-                                logger.info(f"[WEBHOOK-TWILIO] 📄 INICIANDO ENVIO DO PDF: {pdf_filename} ({pdf_size_mb:.2f} MB)")
-                                logger.info(f"[WEBHOOK-TWILIO] PDF URL: {pdf_url}")
-                                
-                                # Verifica se a URL está acessível antes de enviar
-                                try:
-                                    async with httpx.AsyncClient(timeout=10.0) as client:
-                                        test_response = await client.head(pdf_url, follow_redirects=True)
-                                        logger.info(f"[WEBHOOK-TWILIO] PDF URL test response: {test_response.status_code}")
-                                        if test_response.status_code != 200:
-                                            logger.warning(f"[WEBHOOK-TWILIO] ⚠️ PDF URL retornou status {test_response.status_code}, mas tentando enviar mesmo assim")
-                                except Exception as url_test_error:
-                                    logger.error(f"[WEBHOOK-TWILIO] ❌ Erro ao testar URL do PDF: {str(url_test_error)}")
-                                    logger.warning(f"[WEBHOOK-TWILIO] Continuando mesmo assim...")
-                                
-                                try:
-                                    logger.info(f"[WEBHOOK-TWILIO] 🚀 Chamando twilio_provider.send_media para PDF...")
-                                    pdf_sid = await asyncio.to_thread(twilio_provider.send_media, from_, pdf_url, "document", "BOT")
-                                    if pdf_sid:
-                                        logger.info(f"[WEBHOOK-TWILIO] ✅✅✅ PDF ENVIADO COM SUCESSO! SID: {pdf_sid}")
-                                        pdf_sent = True
-                                    else:
-                                        logger.warning(f"[WEBHOOK-TWILIO] ⚠️ send_media retornou None/empty para PDF")
-                                    await asyncio.sleep(3)  # Delay maior entre envios (3 segundos)
-                                except Exception as e:
-                                    error_msg = str(e)
-                                    logger.error(f"[WEBHOOK-TWILIO] ❌❌❌ ERRO AO ENVIAR PDF: {error_msg}", exc_info=True)
-                                    # Se falhar, envia mensagem informando que o PDF está disponível
-                                    try:
-                                        pdf_info_msg = f"📄 O catálogo completo em PDF está disponível no link:\n{pdf_url}\n\nVocê pode baixar e visualizar pelo link acima! 📱✨"
-                                        await asyncio.to_thread(twilio_provider.send_text, from_, pdf_info_msg, "BOT")
-                                        logger.info(f"[WEBHOOK-TWILIO] ✅ Enviada mensagem com link do PDF (fallback após erro)")
-                                        await asyncio.sleep(2)
-                                    except Exception as link_error:
-                                        logger.error(f"[WEBHOOK-TWILIO] Erro ao enviar link do PDF: {str(link_error)}")
-                        else:
-                            logger.warning(f"[WEBHOOK-TWILIO] ⚠️ PDF não encontrado no mapeamento de arquivos")
-                        
-                        # Envia imagem também (se existir no mapeamento)
-                        if "image" in files and files.get("image"):
-                            from urllib.parse import quote
-                            import httpx
-                            
-                            img_filename = files['image']
-                            img_url = f"{public_url}/resources/{quote(img_filename)}"
-                            logger.info(f"[WEBHOOK-TWILIO] Tentando enviar imagem: {img_url}")
-                            
-                            # Verifica se a URL está acessível antes de enviar
-                            try:
-                                async with httpx.AsyncClient(timeout=10.0) as client:
-                                    test_response = await client.head(img_url, follow_redirects=True)
-                                    logger.info(f"[WEBHOOK-TWILIO] URL test response: {test_response.status_code}")
-                                    if test_response.status_code != 200:
-                                        logger.warning(f"[WEBHOOK-TWILIO] URL retornou status {test_response.status_code}, mas tentando enviar mesmo assim")
-                            except Exception as url_test_error:
-                                logger.error(f"[WEBHOOK-TWILIO] Erro ao testar URL: {str(url_test_error)}")
-                                logger.warning(f"[WEBHOOK-TWILIO] Continuando mesmo assim...")
-                            
-                            try:
-                                logger.info(f"[WEBHOOK-TWILIO] 🖼️ INICIANDO ENVIO DA IMAGEM: {img_filename}")
-                                img_sid = await asyncio.to_thread(twilio_provider.send_media, from_, img_url, "image", "BOT")
-                                if img_sid:
-                                    logger.info(f"[WEBHOOK-TWILIO] ✅✅✅ IMAGEM ENVIADA COM SUCESSO! SID: {img_sid}")
-                                else:
-                                    logger.warning(f"[WEBHOOK-TWILIO] ⚠️ send_media retornou None/empty para imagem")
-                            except Exception as e:
-                                logger.error(f"[WEBHOOK-TWILIO] ❌❌❌ ERRO AO ENVIAR IMAGEM: {str(e)}", exc_info=True)
-                        else:
-                            logger.warning(f"[WEBHOOK-TWILIO] ⚠️ Imagem não encontrada no mapeamento de arquivos")
-                    else:
-                        logger.warning(f"[WEBHOOK-TWILIO] Catálogo '{catalog_name}' (normalized: '{normalized_catalog_name}') não encontrado no mapeamento")
-                        logger.warning(f"[WEBHOOK-TWILIO] Catálogos disponíveis: {list(catalog_files.keys())}")
-                except Exception as e:
-                    logger.error(f"[WEBHOOK-TWILIO] Erro ao enviar catálogo {catalog_name}: {str(e)}")
-            
-            # Marca que catálogos foram enviados
-            catalogs_sent = True
-        
-        # Remove frases da resposta que mencionam que não conseguiu acessar o catálogo
-        # se os catálogos foram enviados com sucesso
-        if catalogs_sent:
-            # Remove frases comuns que indicam erro de acesso (mais abrangente)
-            error_phrases = [
-                r"Desculpa pela (inconveniência|confusão), mas (estou com dificuldades|não estou conseguindo|parece que não estou conseguindo) (para )?acessar (os )?catálogos?.*?\n",
-                r"não (estou )?conseguindo (acessar|enviar) (os )?catálogos?.*?\n",
-                r"dificuldades (para )?acessar (os )?catálogos?.*?\n",
-                r"não consegui (acessar|enviar) (os )?catálogos?.*?\n",
-                r"Desculpa pela (inconveniência|confusão), mas.*?não estou conseguindo.*?catálogos?.*?\n",
-                r"parece que não estou conseguindo.*?catálogos?.*?\n",
-                r"Enquanto isso, posso te ajudar.*?\n",  # Remove a frase "Enquanto isso..."
-            ]
-            original_reply = reply
-            for phrase in error_phrases:
-                reply = re.sub(phrase, '', reply, flags=re.IGNORECASE | re.DOTALL)
-            
-            # Remove parágrafos inteiros que mencionam não conseguir acessar
-            lines = reply.split('\n')
-            filtered_lines = []
-            skip_until_list = False
-            
-            for line in lines:
-                line_lower = line.lower().strip()
-                
-                # Detecta início de frase de erro
-                if any(phrase in line_lower for phrase in [
-                    'desculpa pela', 'não estou conseguindo', 'dificuldades para acessar', 
-                    'não consegui acessar', 'parece que não estou conseguindo',
-                    'enquanto isso, posso te ajudar'
-                ]):
-                    skip_until_list = True
-                    continue
-                
-                # Se encontrar uma lista (começa com - ou • ou número), para de pular
-                if line.strip().startswith(('-', '•', '*')) or (line.strip() and line.strip()[0].isdigit()):
-                    skip_until_list = False
-                    filtered_lines.append(line)
-                elif not skip_until_list:
-                    filtered_lines.append(line)
-            
-            reply = '\n'.join(filtered_lines)
-            # Limpa espaços extras e quebras de linha duplas
-            reply = re.sub(r'\n\s*\n+', '\n\n', reply).strip()
-            if reply != original_reply:
-                logger.info(f"[WEBHOOK-TWILIO] ✅ Resposta limpa: removidas frases de erro de acesso")
-                logger.info(f"[WEBHOOK-TWILIO] Reply after cleaning: {reply[:300]}...")
+        # Chama função reutilizável
+        return await _process_incoming_whatsapp_message(
+            provider_name="TWILIO",
+            from_e164=from_,
+            body_text=body,
+            medias=medias,
+            profile_name=profile_name,
+            db=db,
+            logger=logger
+        )
         
     except Exception as e:
-        logger.error(f"[WEBHOOK-TWILIO] Error generating LLM reply: {str(e)}", exc_info=True)
-        reply = "Desculpe, ocorreu um erro ao processar sua mensagem. Por favor, tente novamente."
-    await _broadcast(t.id, {"type": "assistant.typing.stop"})
+        logger.error(f"[WEBHOOK-TWILIO] Error parsing webhook: {str(e)}", exc_info=True)
+        return {"status": "error", "message": str(e)}
 
-    m_assist = Message(thread_id=t.id, role="assistant", content=reply)
-    db.add(m_assist)
-    db.commit()
-    db.refresh(m_assist)
-
-    await _broadcast(
-        t.id,
-        {"type": "message.created", "message": {"id": m_assist.id, "role": "assistant", "content": reply}},
-    )
-
-    # Envia resposta via Twilio
-    if not reply or not reply.strip():
-        logger.warning(f"[WEBHOOK-TWILIO] Reply is empty, skipping send")
-        return {"status": "ok", "skipped": "empty_reply"}
-    
-    if not from_ or not from_.strip():
-        logger.error(f"[WEBHOOK-TWILIO] No phone number to send to (from_ is empty)")
-        return {"status": "error", "message": "No phone number"}
-    
-    # Garante que o número está no formato correto (a função send_text já faz isso, mas vamos garantir)
-    phone_to_send = from_.strip()
-    if not phone_to_send.startswith("+"):
-        logger.warning(f"[WEBHOOK-TWILIO] Phone number doesn't start with +, normalizing: {phone_to_send}")
-        if not phone_to_send.startswith("whatsapp:"):
-            phone_to_send = "+" + phone_to_send.lstrip("+")
+# -----------------------------
+# Webhooks WhatsApp - Z-API
+# -----------------------------
+@app.post("/webhooks/zapi")
+async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
+    logger = logging.getLogger(__name__)
+    logger.info("[WEBHOOK-ZAPI] ========== Received POST request ==========")
     
     try:
-        logger.info(f"[WEBHOOK-TWILIO] Sending reply to {phone_to_send}: {reply[:50]}...")
-        logger.info(f"[WEBHOOK-TWILIO] Reply length: {len(reply)} chars")
+        # Log do body raw para debug
+        body_bytes = await req.body()
+        logger.info(f"[WEBHOOK-ZAPI] Raw body length: {len(body_bytes)} bytes")
         
-        sid = await asyncio.to_thread(twilio_provider.send_text, phone_to_send, reply, "BOT")
-        
-        if sid:
-            logger.info(f"[WEBHOOK-TWILIO] ✅ Message sent successfully. SID: {sid}")
-        else:
-            logger.warning(f"[WEBHOOK-TWILIO] ⚠️ send_text returned empty SID, but no exception was raised")
-            
-    except Exception as e:
-        logger.error(f"[WEBHOOK-TWILIO] ❌ Error sending reply to {phone_to_send}: {str(e)}", exc_info=True)
-        logger.error(f"[WEBHOOK-TWILIO] Exception type: {type(e).__name__}")
-        # Não retorna erro para não quebrar o webhook, mas loga o problema
-        # Tenta enviar uma mensagem de erro genérica se possível
+        # Tenta fazer parse do JSON
         try:
-            error_msg = "Desculpe, houve um problema técnico. Nossa equipe foi notificada."
-            await asyncio.to_thread(twilio_provider.send_text, phone_to_send, error_msg, "BOT")
-        except:
-            logger.error(f"[WEBHOOK-TWILIO] Failed to send error message too")
+            payload = json.loads(body_bytes.decode('utf-8'))
+        except json.JSONDecodeError as je:
+            logger.error(f"[WEBHOOK-ZAPI] JSON decode error: {str(je)}")
+            logger.error(f"[WEBHOOK-ZAPI] Raw body (first 500 chars): {body_bytes[:500]}")
+            return {"status": "error", "message": f"Invalid JSON: {str(je)}"}
+        
+        # Log completo do payload para debug
+        logger.info(f"[WEBHOOK-ZAPI] Full payload keys: {list(payload.keys())}")
+        logger.info(f"[WEBHOOK-ZAPI] Payload: {json.dumps(payload, indent=2, ensure_ascii=False)[:1000]}")
+        
+        # ⚠️ BLOQUEIO ABSOLUTO: Ignora mensagens de grupos ANTES de qualquer processamento
+        if is_zapi_group_message(payload):
+            # Extrai informações para log (sem processar)
+            chat_id = (
+                payload.get("chatId") or 
+                payload.get("remoteJid") or 
+                payload.get("from") or 
+                payload.get("to") or
+                "unknown"
+            )
+            sender_name = (
+                payload.get("senderName") or 
+                payload.get("chatName") or 
+                payload.get("pushName") or
+                "unknown"
+            )
+            logger.info(f"[ZAPI][GROUP] Ignorando mensagem de grupo | chatId={chat_id} | senderName={sender_name}")
+            return {"ok": True, "ignored": "group"}
+        
+        # Ignora mensagens enviadas por nós mesmos (fromMe=true)
+        if payload.get("fromMe") is True:
+            logger.info("[WEBHOOK-ZAPI] ⏭️ Ignoring message fromMe=true")
+            return {"status": "ok", "ignored": "fromMe"}
+        
+        # Extrai número do telefone - Z-API pode enviar em diferentes formatos
+        phone_digits = payload.get("phone", "") or payload.get("phoneNumber", "") or payload.get("from", "")
+        
+        # Se ainda não encontrou, tenta extrair de outros campos
+        if not phone_digits:
+            # Tenta extrair de "key" (formato: "5544999999999@s.whatsapp.net")
+            key = payload.get("key", {})
+            if isinstance(key, dict):
+                phone_digits = key.get("remoteJid", "").split("@")[0] if "@" in key.get("remoteJid", "") else ""
+        
+        if not phone_digits:
+            logger.warning(f"[WEBHOOK-ZAPI] ❌ No phone number found in payload")
+            logger.warning(f"[WEBHOOK-ZAPI] Available keys: {list(payload.keys())}")
+            return {"status": "error", "message": "No phone number"}
+        
+        # Remove @s.whatsapp.net se presente
+        phone_digits = phone_digits.replace("@s.whatsapp.net", "").replace("@c.us", "")
+        
+        # Converte para E.164: "5544999999999" => "+5544999999999"
+        from_e164 = "+" + phone_digits if not phone_digits.startswith("+") else phone_digits
+        
+        logger.info(f"[WEBHOOK-ZAPI] 📱 Phone extracted: {from_e164}")
+        
+        # Extrai texto da mensagem - Z-API pode enviar em diferentes formatos
+        body_text = ""
+        
+        # Formato 1: payload.text.message
+        text_data = payload.get("text", {})
+        if isinstance(text_data, dict):
+            body_text = text_data.get("message", "") or text_data.get("body", "")
+        elif isinstance(text_data, str):
+            body_text = text_data
+        
+        # Formato 2: payload.message.text ou payload.message.body
+        if not body_text:
+            message_data = payload.get("message", {})
+            if isinstance(message_data, dict):
+                text_obj = message_data.get("text", {}) or message_data.get("conversation", "")
+                if isinstance(text_obj, dict):
+                    body_text = text_obj.get("message", "") or text_obj.get("body", "")
+                elif isinstance(text_obj, str):
+                    body_text = text_obj
+        
+        # Formato 3: payload.body (direto)
+        if not body_text:
+            body_text = payload.get("body", "") or payload.get("messageText", "")
+        
+        # Extrai nome do perfil
+        profile_name = (
+            payload.get("senderName") or 
+            payload.get("chatName") or 
+            payload.get("pushName") or
+            payload.get("name") or
+            None
+        )
+        
+        logger.info(f"[WEBHOOK-ZAPI] 💬 Message text: '{body_text[:100]}'")
+        if profile_name:
+            logger.info(f"[WEBHOOK-ZAPI] 👤 Profile name: {profile_name}")
+        
+        # Prepara lista de mídias
+        medias = []
+        
+        # Detecta áudio
+        if "audio" in payload and payload["audio"]:
+            audio_data = payload["audio"]
+            audio_url = audio_data.get("audioUrl") or audio_data.get("url")
+            if audio_url:
+                medias.append({
+                    "url": audio_url,
+                    "type": "audio",
+                    "filename": None,
+                    "mime_type": audio_data.get("mimeType") or audio_data.get("mimetype")
+                })
+                logger.info(f"[WEBHOOK-ZAPI] 🎵 Audio detected: {audio_url}")
+        
+        # Detecta imagem
+        if "image" in payload and payload["image"]:
+            image_data = payload["image"]
+            image_url = image_data.get("imageUrl") or image_data.get("url")
+            if image_url:
+                medias.append({
+                    "url": image_url,
+                    "type": "image",
+                    "filename": None,
+                    "mime_type": image_data.get("mimeType") or image_data.get("mimetype")
+                })
+                logger.info(f"[WEBHOOK-ZAPI] 🖼️ Image detected: {image_url}")
+        
+        # Detecta documento
+        if "document" in payload and payload["document"]:
+            doc_data = payload["document"]
+            doc_url = doc_data.get("documentUrl") or doc_data.get("url")
+            if doc_url:
+                medias.append({
+                    "url": doc_url,
+                    "type": "document",
+                    "filename": doc_data.get("fileName") or doc_data.get("filename"),
+                    "mime_type": doc_data.get("mimeType") or doc_data.get("mimetype")
+                })
+                logger.info(f"[WEBHOOK-ZAPI] 📄 Document detected: {doc_url}")
+        
+        if medias:
+            logger.info(f"[WEBHOOK-ZAPI] 📎 Total media files: {len(medias)}")
+        
+        # Chama função reutilizável
+        logger.info(f"[WEBHOOK-ZAPI] ✅ Processing message...")
+        result = await _process_incoming_whatsapp_message(
+            provider_name="ZAPI",
+            from_e164=from_e164,
+            body_text=body_text,
+            medias=medias,
+            profile_name=profile_name,
+            db=db,
+            logger=logger
+        )
+        logger.info(f"[WEBHOOK-ZAPI] ✅ Message processed successfully: {result}")
+        return result
+            
+    except Exception as e:
+        logger.error(f"[WEBHOOK-ZAPI] ❌ ERROR parsing webhook: {str(e)}", exc_info=True)
+        import traceback
+        logger.error(f"[WEBHOOK-ZAPI] Traceback: {traceback.format_exc()}")
+        return {"status": "error", "message": str(e)}
+
+@app.get("/debug/zapi-webhook-test")
+async def zapi_webhook_test():
+    """Endpoint de teste para verificar se o webhook Z-API está acessível"""
+    import os
+    from .providers import get_active_provider
     
-    return {"status": "ok"}
+    provider = get_active_provider()
+    provider_name = os.getenv("WHATSAPP_PROVIDER", "zapi")
+    
+    return {
+        "status": "ok",
+        "webhook_endpoint": "/webhooks/zapi",
+        "provider": provider_name,
+        "provider_module": provider.__name__ if provider else None,
+        "zapi_configured": bool(os.getenv("ZAPI_INSTANCE_ID")),
+        "zapi_instance_id": os.getenv("ZAPI_INSTANCE_ID", "NOT_SET"),
+        "public_url": os.getenv("PUBLIC_BASE_URL", "http://localhost:8000"),
+        "webhook_url": f"{os.getenv('PUBLIC_BASE_URL', 'http://localhost:8000')}/webhooks/zapi",
+        "instructions": "Configure este webhook_url no painel da Z-API"
+    }
 
 # -----------------------------
 # Stats (dashboard)
