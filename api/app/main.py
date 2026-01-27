@@ -1381,11 +1381,15 @@ async def _process_incoming_whatsapp_message(
             
             logger.info(f"[WEBHOOK-{provider_name}] Processing media {i+1}/{len(medias)}: {mime_type}")
             
+            # Extrai zapi_message_id da mídia se disponível
+            zapi_message_id = media.get("zapi_message_id")
+            
             result = await media_processor.process_media(
                 media_url=media_url,
                 media_type=media_type,
                 filename=filename,
-                mime_type=mime_type
+                mime_type=mime_type,
+                zapi_message_id=zapi_message_id
             )
             
             if result["success"]:
@@ -2366,6 +2370,14 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
         if profile_name:
             logger.info(f"[WEBHOOK-ZAPI] 👤 Profile name: {profile_name}")
         
+        # Extrai messageId do Z-API para usar como fallback se URL do Backblaze falhar
+        zapi_message_id = (
+            payload.get("messageId") or 
+            payload.get("zaapId") or 
+            payload.get("id") or
+            payload.get("key", {}).get("id") if isinstance(payload.get("key"), dict) else None
+        )
+        
         # Prepara lista de mídias
         medias = []
         
@@ -2378,9 +2390,10 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
                     "url": audio_url,
                     "type": "audio",
                     "filename": None,
-                    "mime_type": audio_data.get("mimeType") or audio_data.get("mimetype")
+                    "mime_type": audio_data.get("mimeType") or audio_data.get("mimetype"),
+                    "zapi_message_id": zapi_message_id  # Adiciona messageId para fallback
                 })
-                logger.info(f"[WEBHOOK-ZAPI] 🎵 Audio detected: {audio_url}")
+                logger.info(f"[WEBHOOK-ZAPI] 🎵 Audio detected: {audio_url}, messageId: {zapi_message_id}")
         
         # Detecta imagem
         if "image" in payload and payload["image"]:
@@ -2391,9 +2404,10 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
                     "url": image_url,
                     "type": "image",
                     "filename": None,
-                    "mime_type": image_data.get("mimeType") or image_data.get("mimetype")
+                    "mime_type": image_data.get("mimeType") or image_data.get("mimetype"),
+                    "zapi_message_id": zapi_message_id  # Adiciona messageId para fallback
                 })
-                logger.info(f"[WEBHOOK-ZAPI] 🖼️ Image detected: {image_url}")
+                logger.info(f"[WEBHOOK-ZAPI] 🖼️ Image detected: {image_url}, messageId: {zapi_message_id}")
         
         # Detecta documento
         if "document" in payload and payload["document"]:
@@ -2404,9 +2418,10 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
                     "url": doc_url,
                     "type": "document",
                     "filename": doc_data.get("fileName") or doc_data.get("filename"),
-                    "mime_type": doc_data.get("mimeType") or doc_data.get("mimetype")
+                    "mime_type": doc_data.get("mimeType") or doc_data.get("mimetype"),
+                    "zapi_message_id": zapi_message_id  # Adiciona messageId para fallback
                 })
-                logger.info(f"[WEBHOOK-ZAPI] 📄 Document detected: {doc_url}")
+                logger.info(f"[WEBHOOK-ZAPI] 📄 Document detected: {doc_url}, messageId: {zapi_message_id}")
         
         if medias:
             logger.info(f"[WEBHOOK-ZAPI] 📎 Total media files: {len(medias)}")
