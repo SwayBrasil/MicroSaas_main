@@ -1391,6 +1391,10 @@ async def _process_incoming_whatsapp_message(
             filename = media.get("filename")
             mime_type = media.get("mime_type")
             
+            # C) Log cada item de mídia (URL truncada)
+            _url_preview = (media_url or "")[:100] + ("..." if len(media_url or "") > 100 else "")
+            logger.info(f"[WEBHOOK-{provider_name}] media item {i+1}: url={_url_preview} type={media_type} mime={mime_type} filename={filename}")
+            
             if not media_url:
                 continue
             
@@ -2296,6 +2300,7 @@ async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, pro
         _logger.exception("[ZAPI][BATCH] Erro no processamento do bloco: %s", e)
         try:
             fallback = "Desculpe, tive um problema ao processar. Pode tentar de novo ou falar com nosso atendente? 😊"
+            _logger.info("[WEBHOOK-ZAPI] Sending fallback (exception) to %s", from_e164)
             await asyncio.to_thread(whatsapp_send_text, from_e164, fallback, "BOT")
         except Exception as send_err:
             _logger.error("[ZAPI][BATCH] Falha ao enviar mensagem de fallback: %s", send_err)
@@ -2318,17 +2323,17 @@ async def zapi_webhook_status():
     """Z-API envia status (entregue/lido etc.) aqui; aceitar para evitar 404 nos logs."""
     return {"ok": True}
 
+_INBOUND_LOG_MAX = 3000  # truncar payload para não vazar tokens
+
 @app.post("/webhooks/zapi")
 async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
     logger = logging.getLogger(__name__)
     logger.info("[WEBHOOK-ZAPI] ========== Received POST request ==========")
     
     try:
-        # Log do body raw para debug
         body_bytes = await req.body()
         logger.info(f"[WEBHOOK-ZAPI] Raw body length: {len(body_bytes)} bytes")
         
-        # Tenta fazer parse do JSON
         try:
             payload = json.loads(body_bytes.decode('utf-8'))
         except json.JSONDecodeError as je:
@@ -2336,9 +2341,27 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
             logger.error(f"[WEBHOOK-ZAPI] Raw body (first 500 chars): {body_bytes[:500]}")
             return {"status": "error", "message": f"Invalid JSON: {str(je)}"}
         
-        # Log completo do payload para debug
-        logger.info(f"[WEBHOOK-ZAPI] Full payload keys: {list(payload.keys())}")
-        logger.info(f"[WEBHOOK-ZAPI] Payload: {json.dumps(payload, indent=2, ensure_ascii=False)[:1000]}")
+        # A) Log inbound: raw truncado + chaves
+        raw_trunc = json.dumps(payload, ensure_ascii=False)[:_INBOUND_LOG_MAX]
+        if len(json.dumps(payload, ensure_ascii=False)) > _INBOUND_LOG_MAX:
+            raw_trunc += "...[truncated]"
+        logger.info(f"[WEBHOOK-ZAPI] INBOUND raw: {raw_trunc}")
+        logger.info(f"[WEBHOOK-ZAPI] INBOUND keys: {list(payload.keys())}")
+        
+        # A) Extrair from_me de vários caminhos (evitar processar mensagem do próprio bot)
+        from_me = payload.get("fromMe") or payload.get("isFromMe") or payload.get("from_me")
+        if from_me is None and isinstance(payload.get("data"), dict):
+            from_me = payload["data"].get("fromMe") or payload["data"].get("isFromMe")
+        if from_me is None and isinstance(payload.get("message"), dict):
+            from_me = payload["message"].get("fromMe") or payload["message"].get("isFromMe")
+        if from_me is None and isinstance(payload.get("key"), dict):
+            from_me = payload["key"].get("fromMe")
+        logger.info(f"[WEBHOOK-ZAPI] from_me={from_me}")
+        
+        # B) Ignorar mensagens do próprio bot (evita loop e duplicação)
+        if from_me:
+            logger.info("[WEBHOOK-ZAPI] Ignoring fromMe event")
+            return {"status": "ok", "ignored": "fromMe"}
         
         # ⚠️ BLOQUEIO ABSOLUTO: Ignora mensagens de grupos ANTES de qualquer processamento
         if is_zapi_group_message(payload):
@@ -2359,11 +2382,6 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
             logger.info(f"[ZAPI][GROUP] Ignorando mensagem de grupo | chatId={chat_id} | senderName={sender_name}")
             return {"ok": True, "ignored": "group"}
         
-        # Ignora mensagens enviadas por nós mesmos (fromMe=true)
-        if payload.get("fromMe") is True:
-            logger.info("[WEBHOOK-ZAPI] ⏭️ Ignoring message fromMe=true")
-            return {"status": "ok", "ignored": "fromMe"}
-        
         # D1) Só processar eventos com conteúdo real (texto ou mídia); ignora status/ack/typing
         from .services.zapi_batcher import (
             parse_zapi_payload_to_event,
@@ -2378,6 +2396,10 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
         
         from_e164, body_text, medias, profile_name = parsed
         from_e164 = _normalize_phone(from_e164)
+        
+        # C) Log medias parseadas (URLs truncadas)
+        _medias_log = [{"type": m.get("type"), "url": (m.get("url") or "")[:80] + ("..." if len(m.get("url") or "") > 80 else ""), "mime": m.get("mime_type"), "filename": m.get("filename")} for m in medias]
+        logger.info(f"[WEBHOOK-ZAPI] medias parsed: {_medias_log}")
         
         # Blocklist
         if is_blocked_number(from_e164):

@@ -42,6 +42,29 @@ Ou seja: várias coisas juntas = **um bloco**, **uma resposta**.
 
 ---
 
+## Teste após correção (IA não respondia a imagem)
+
+1. Rebuild e subir a API:
+   ```bash
+   cd ~/microsaas-infra
+   docker compose build --no-cache thatamimos-api
+   docker compose up -d thatamimos-api
+   ```
+2. Enviar **uma imagem** pelo WhatsApp para o número conectado à Z-API.
+3. Verificar nos logs (`docker compose logs -f thatamimos-api`) que aparecem, na ordem:
+   - `[WEBHOOK-ZAPI] INBOUND raw: ...`
+   - `[WEBHOOK-ZAPI] from_me=False` (se for mensagem do usuário; se for do bot, `from_me=True` e "Ignoring fromMe event")
+   - `[WEBHOOK-ZAPI] medias parsed: [...]`
+   - Após ~15 s: `[ZAPI][BATCH] Flush para +55...`
+   - `[WEBHOOK-ZAPI] media item 1: url=... type=image ...`
+   - `[WEBHOOK-ZAPI] Processing media 1/1: image`
+   - `[WEBHOOK-ZAPI] Contexto para LLM: ... chars, 1 mídia(s)`
+   - `[WEBHOOK-ZAPI] Processing LLM for thread ...`
+   - `[WEBHOOK-ZAPI] LLM reply generated ...`
+   - `[WEBHOOK-ZAPI] Sending reply to ...` (ou fallback)
+
+---
+
 ## Variáveis de ambiente (opcional)
 
 No `.env` do servidor (ou infra):

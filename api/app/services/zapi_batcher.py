@@ -309,10 +309,17 @@ def parse_zapi_payload_to_event(payload: dict) -> tuple[str, str, list[dict], st
         or (payload.get("key", {}) or {}).get("id") if isinstance(payload.get("key"), dict) else None
     )
 
+    def _media_url(obj: dict, *keys: str) -> str:
+        for k in keys:
+            v = obj.get(k)
+            if v and isinstance(v, str):
+                return v
+        return ""
+
     medias: list[dict] = []
     if payload.get("audio") and isinstance(payload["audio"], dict):
         a = payload["audio"]
-        url = a.get("audioUrl") or a.get("url")
+        url = _media_url(a, "audioUrl", "url", "mediaUrl", "link", "downloadUrl")
         if url:
             medias.append({
                 "url": url,
@@ -321,28 +328,34 @@ def parse_zapi_payload_to_event(payload: dict) -> tuple[str, str, list[dict], st
                 "mime_type": a.get("mimeType") or a.get("mimetype"),
                 "zapi_message_id": zapi_message_id,
             })
-    if payload.get("image") and isinstance(payload["image"], dict):
-        img = payload["image"]
-        url = img.get("imageUrl") or img.get("url")
-        if url:
-            medias.append({
-                "url": url,
-                "type": "image",
-                "filename": None,
-                "mime_type": img.get("mimeType") or img.get("mimetype"),
-                "zapi_message_id": zapi_message_id,
-            })
-    if payload.get("document") and isinstance(payload.get("document"), dict):
-        doc = payload["document"]
-        url = doc.get("documentUrl") or doc.get("url")
-        if url:
-            medias.append({
-                "url": url,
-                "type": "document",
-                "filename": doc.get("fileName") or doc.get("filename"),
-                "mime_type": doc.get("mimeType") or doc.get("mimetype"),
-                "zapi_message_id": zapi_message_id,
-            })
+    # image: payload.image ou payload.imageMessage ou payload.photo
+    for img_key in ("image", "imageMessage", "photo"):
+        img = payload.get(img_key) if isinstance(payload.get(img_key), dict) else None
+        if img:
+            url = _media_url(img, "imageUrl", "url", "mediaUrl", "link", "downloadUrl")
+            if url:
+                medias.append({
+                    "url": url,
+                    "type": "image",
+                    "filename": img.get("fileName") or img.get("filename"),
+                    "mime_type": img.get("mimeType") or img.get("mimetype"),
+                    "zapi_message_id": zapi_message_id,
+                })
+            break
+    # document: payload.document ou payload.documentMessage
+    for doc_key in ("document", "documentMessage"):
+        doc = payload.get(doc_key) if isinstance(payload.get(doc_key), dict) else None
+        if doc:
+            url = _media_url(doc, "documentUrl", "url", "mediaUrl", "link", "downloadUrl")
+            if url:
+                medias.append({
+                    "url": url,
+                    "type": "document",
+                    "filename": doc.get("fileName") or doc.get("filename"),
+                    "mime_type": doc.get("mimeType") or doc.get("mimetype"),
+                    "zapi_message_id": zapi_message_id,
+                })
+            break
 
     if not body_text.strip() and not medias:
         return None
