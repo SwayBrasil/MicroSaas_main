@@ -1395,36 +1395,40 @@ async def _process_incoming_whatsapp_message(
                 continue
             
             logger.info(f"[WEBHOOK-{provider_name}] Processing media {i+1}/{len(medias)}: {mime_type}")
-            
-            # Extrai zapi_message_id da mídia se disponível
             zapi_message_id = media.get("zapi_message_id")
-            
-            result = await media_processor.process_media(
-                media_url=media_url,
-                media_type=media_type,
-                filename=filename,
-                mime_type=mime_type,
-                zapi_message_id=zapi_message_id
-            )
-            
-            if result["success"]:
-                if media_type == "audio":
-                    media_context += f"\n[Áudio transcrito]: {result['content']}\n"
-                elif media_type == "image":
-                    media_context += f"\n[Descrição da imagem]: {result['content']}\n"
+            try:
+                result = await media_processor.process_media(
+                    media_url=media_url,
+                    media_type=media_type,
+                    filename=filename,
+                    mime_type=mime_type,
+                    zapi_message_id=zapi_message_id
+                )
+                if result.get("success"):
+                    content = result.get("content", "")
+                    if media_type == "audio":
+                        media_context += f"\n[Áudio transcrito]: {content}\n"
+                    elif media_type == "image":
+                        media_context += f"\n[Descrição da imagem]: {content}\n"
+                    else:
+                        media_context += f"\n[Conteúdo do documento]: {content}\n"
                 else:
-                    media_context += f"\n[Conteúdo do documento]: {result['content']}\n"
-            else:
-                media_context += f"\n[Erro ao processar mídia {i+1}]: {result.get('error', 'Erro desconhecido')}\n"
-                logger.error(f"[WEBHOOK-{provider_name}] Error processing media: {result.get('error')}")
-    
+                    media_context += f"\n[Erro ao processar mídia {i+1}]: {result.get('error', 'Erro desconhecido')}\n"
+                    logger.error(f"[WEBHOOK-{provider_name}] Error processing media: {result.get('error')}")
+            except Exception as media_err:
+                logger.exception(f"[WEBHOOK-{provider_name}] Exception processing media {i+1}: {media_err}")
+                media_context += f"\n[Erro ao processar mídia {i+1}]: {str(media_err)}\n"
+
     # Combina texto com contexto da mídia
     full_content = body_text
     if media_context:
         full_content = f"{body_text}\n{media_context}".strip()
         if not body_text:
             full_content = media_context.strip()
-    
+    # Se só tinha mídia e nenhuma foi analisada, ainda assim dar contexto para a LLM responder
+    if not full_content.strip() and medias:
+        full_content = "[Cliente enviou mídia(s); não foi possível analisar o conteúdo no momento.]"
+
     # Cria mensagem
     m_user = Message(
         thread_id=t.id,
@@ -2280,12 +2284,19 @@ _zapi_batcher_instance = None
 async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, profile_name: str | None):
     """Chamado pelo ZapiMessageBatcher ao dar flush do buffer (uma vez por bloco agregado)."""
     from .db import SessionLocal
+    _logger = logging.getLogger(__name__)
     db = SessionLocal()
     try:
-        _logger = logging.getLogger(__name__)
         await _process_incoming_whatsapp_message(
             "ZAPI", from_e164, body_text, medias, profile_name, db, _logger
         )
+    except Exception as e:
+        _logger.exception("[ZAPI][BATCH] Erro no processamento do bloco: %s", e)
+        try:
+            fallback = "Desculpe, tive um problema ao processar. Pode tentar de novo ou falar com nosso atendente? 😊"
+            await asyncio.to_thread(whatsapp_send_text, from_e164, fallback, "BOT")
+        except Exception as send_err:
+            _logger.error("[ZAPI][BATCH] Falha ao enviar mensagem de fallback: %s", send_err)
     finally:
         db.close()
 
