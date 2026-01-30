@@ -1429,6 +1429,8 @@ async def _process_incoming_whatsapp_message(
     if not full_content.strip() and medias:
         full_content = "[Cliente enviou mídia(s); não foi possível analisar o conteúdo no momento.]"
 
+    logger.info(f"[WEBHOOK-{provider_name}] Contexto para LLM: {len(full_content)} chars, {len(medias)} mídia(s)")
+
     # Cria mensagem
     m_user = Message(
         thread_id=t.id,
@@ -1659,10 +1661,10 @@ async def _process_incoming_whatsapp_message(
         {"type": "message.created", "message": {"id": m_assist.id, "role": "assistant", "content": reply}},
     )
 
-    # Envia resposta final
+    # Envia resposta final (sempre enviar algo após analisar mídia; fallback se LLM voltar vazio)
     if not reply or not reply.strip():
-        logger.warning(f"[WEBHOOK-{provider_name}] Reply is empty, skipping send")
-        return {"status": "ok", "skipped": "empty_reply"}
+        logger.warning(f"[WEBHOOK-{provider_name}] Reply is empty, sending fallback")
+        reply = "Analisei suas imagens. 😊 Em que posso te ajudar? Se for comprovante de pagamento, nosso atendente confere e te retorna."
     
     if not from_e164 or not from_e164.strip():
         logger.error(f"[WEBHOOK-{provider_name}] No phone number to send to")
