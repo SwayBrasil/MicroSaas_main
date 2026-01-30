@@ -26,6 +26,10 @@ twilio>=9.0.0,<10
 # PDF processing for RAG
 PyPDF2==3.0.1
 
+# Testes
+pytest==8.3.3
+pytest-asyncio==0.24.0
+
 # Evitar duplicidade (já incluído acima)
 # fastapi
 # uvicorn[standard]

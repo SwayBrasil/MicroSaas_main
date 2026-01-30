@@ -46,8 +46,9 @@ from .providers import send_text as whatsapp_send_text, send_media as whatsapp_s
 from .providers.zapi import is_zapi_group_message
 from .realtime import hub
 
-# Rate-limit da mensagem "Recebi sua mídia" (máx. 1x a cada 2 min por número)
+# Rate-limit da mensagem "Recebi sua mídia" (máx. 1x a cada 10 min por número, chave normalizada)
 _processing_msg_sent_at: Dict[str, float] = {}
+_PROCESSING_MSG_TTL_SECONDS = 600
 
 # -----------------------------
 # App & CORS
@@ -1365,13 +1366,19 @@ async def _process_incoming_whatsapp_message(
     first_media = medias[0] if medias else None
     
     if medias:
-        # Evita enviar "Recebi sua mídia" várias vezes seguidas (ex.: sem batching no servidor)
+        # Evita enviar "Recebi sua mídia" várias vezes (sem batching = 1 msg por mídia; chave normalizada)
+        key = _normalize_phone(from_e164) if from_e164 else ""
         now = time.monotonic()
-        if (now - _processing_msg_sent_at.get(from_e164, 0)) > 120:  # no máximo 1x a cada 2 min por número
+        # Limpa entradas antigas para não crescer indefinidamente
+        if len(_processing_msg_sent_at) > 5000:
+            expired = [k for k, v in _processing_msg_sent_at.items() if (now - v) > _PROCESSING_MSG_TTL_SECONDS * 2]
+            for k in expired:
+                del _processing_msg_sent_at[k]
+        if key and (now - _processing_msg_sent_at.get(key, 0)) > _PROCESSING_MSG_TTL_SECONDS:
             processing_msg = "📎 Recebi sua mídia. Estou analisando, um minuto..."
             try:
                 await asyncio.to_thread(whatsapp_send_text, from_e164, processing_msg, "BOT")
-                _processing_msg_sent_at[from_e164] = now
+                _processing_msg_sent_at[key] = now
                 logger.info(f"[WEBHOOK-{provider_name}] Sent processing message to {from_e164}")
             except Exception as e:
                 logger.error(f"[WEBHOOK-{provider_name}] Error sending processing message: {str(e)}")
@@ -2285,8 +2292,12 @@ async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, pro
 def _get_zapi_batcher():
     global _zapi_batcher_instance
     if _zapi_batcher_instance is None:
-        from .services.zapi_batcher import ZapiMessageBatcher
+        from .services.zapi_batcher import ZapiMessageBatcher, ZAPI_BATCH_WINDOW_SECONDS
         _zapi_batcher_instance = ZapiMessageBatcher(_zapi_flush_callback)
+        logging.getLogger(__name__).info(
+            "[ZAPI] Batching ativado: janela=%ds — várias msgs/mídias = 1 resposta",
+            ZAPI_BATCH_WINDOW_SECONDS,
+        )
     return _zapi_batcher_instance
 
 @app.post("/webhooks/zapi")
