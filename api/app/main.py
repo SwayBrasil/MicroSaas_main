@@ -1253,8 +1253,12 @@ async def _process_incoming_whatsapp_message(
     Returns:
         {"status": "ok", "skipped_llm": bool}
     """
+    logger.info(
+        "[PROC] Enter _process_incoming_whatsapp_message: to=%s text_len=%d medias=%d",
+        from_e164, len((body_text or "")), len(medias or []),
+    )
     from .models import Contact
-    
+
     owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
     owner = db.query(User).filter(User.email == owner_email).first()
     if not owner:
@@ -1392,7 +1396,11 @@ async def _process_incoming_whatsapp_message(
             for k in expired:
                 del _processing_msg_sent_at[k]
         if key and (now - _processing_msg_sent_at.get(key, 0)) > _PROCESSING_MSG_TTL_SECONDS:
-            processing_msg = "📎 Recebi sua mídia. Estou analisando, um minuto..."
+            processing_msg = (
+                "✅ Recebi sua imagem! Só um instante que vou analisar 🙂"
+                if not (body_text or "").strip() and medias
+                else "📎 Recebi sua mídia. Estou analisando, um minuto..."
+            )
             try:
                 await asyncio.to_thread(whatsapp_send_text, from_e164, processing_msg, "BOT")
                 _processing_msg_sent_at[key] = now
@@ -2336,6 +2344,13 @@ async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, pro
         "[ZAPI][BATCH] Callback start: to=%s text_len=%s medias=%s",
         from_e164, len(body_text or ""), n_medias,
     )
+    has_text = bool((body_text or "").strip())
+    has_media = bool(medias)
+    if not has_text and not has_media:
+        _logger.info("[ZAPI][BATCH] Callback early-return: no text and no media")
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _logger.info("[ZAPI][BATCH] Callback end: to=%s elapsed_ms=%s", from_e164, elapsed_ms)
+        return
     db = SessionLocal()
     try:
         await asyncio.wait_for(
@@ -2344,6 +2359,7 @@ async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, pro
             ),
             timeout=45.0,
         )
+        _logger.info("[ZAPI][BATCH] Callback processed ok")
     except asyncio.TimeoutError:
         _logger.warning(
             "[ZAPI][BATCH] Timeout do bloco inteiro (45s) para %s — enviando fallback",

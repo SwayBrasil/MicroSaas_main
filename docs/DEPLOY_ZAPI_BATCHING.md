@@ -60,19 +60,20 @@ Ou seja: várias coisas juntas = **um bloco**, **uma resposta**.
 
 3. Logs filtrados (provar o caminho completo):
    ```bash
-   docker compose logs -f thatamimos-api | egrep -i "WEBHOOK-ZAPI|ZAPI\]\[BATCH\]|Media start|Media done|timeout|fallback|Processing LLM|LLM reply"
+   docker compose logs -f --tail=200 thatamimos-api | egrep -i "ZAPI\]\[BATCH\]|PROC\]|Contexto para LLM|Media start|timeout|fallback|Sending reply"
    ```
    Ou com nome do serviço `api`:
    ```bash
-   docker compose logs -f api | egrep -i "WEBHOOK-ZAPI|ZAPI\]\[BATCH\]|Media start|Media done|timeout|fallback|Processing LLM|LLM reply"
+   docker compose logs -f --tail=200 api | egrep -i "ZAPI\]\[BATCH\]|PROC\]|Contexto para LLM|Media start|timeout|fallback|Sending reply"
    ```
 
-4. Verificar nos logs que aparecem, na ordem:
+4. Verificar nos logs que aparecem, na ordem (mídia-only não pode mais encerrar em 6ms sem processar):
    - `[WEBHOOK-ZAPI] INBOUND raw: ...`
    - `[WEBHOOK-ZAPI] from_me=False` (mensagem do usuário; se do bot: `from_me=True` e "Ignoring fromMe event")
    - `[WEBHOOK-ZAPI] medias parsed: [...]`
    - Após ~15 s: `[ZAPI][BATCH] Flush para +55...`
-   - `[ZAPI][BATCH] Callback start: to=... text_len=... medias=...`
+   - `[ZAPI][BATCH] Callback start: to=... text_len=0 medias=1` (mídia-only)
+   - **`[PROC] Enter _process_incoming_whatsapp_message: to=... text_len=0 medias=1`** — prova que o processamento foi chamado
    - `[WEBHOOK-ZAPI] Media start 1/1 type=image ...`
    - `[WEBHOOK-ZAPI] Processing media 1/1: image`
    - `[WEBHOOK-ZAPI] Media done 1/1 success=... elapsed_ms=...` (ou `Media timeout` se URL travar)
@@ -80,7 +81,10 @@ Ou seja: várias coisas juntas = **um bloco**, **uma resposta**.
    - `[WEBHOOK-ZAPI] Processing LLM for thread ...`
    - `[WEBHOOK-ZAPI] LLM reply generated ...` (ou `Reply vazio — enviando fallback`)
    - `[WEBHOOK-ZAPI] Sending reply to ...` (ou fallback)
+   - `[ZAPI][BATCH] Callback processed ok`
    - `[ZAPI][BATCH] Callback end: to=... elapsed_ms=...`
+
+   **Critério de sucesso:** Nunca deve acontecer `Callback end elapsed_ms<50` com `medias>0` sem aparecer `[PROC] Enter...` (isso indicaria return precoce; com o fix, callback só retorna cedo quando não há texto nem mídia).
 
 ---
 
@@ -118,3 +122,4 @@ docker compose build --no-cache thatamimos-api && docker compose up -d thatamimo
 | Logs não mostram "Evento enfileirado" / "Flush" | Código antigo ainda em execução | `git pull` e restart da API |
 | Flush acontece mas não aparece Contexto/LLM/Sending reply | Download ou análise de mídia travando sem timeout | Timeout 25s por mídia + 45s no bloco + fallback (já aplicado) |
 | from_me aparece None quando é false | Uso de `payload.get("fromMe") or ...` (falsy) | Parse por chave `"fromMe" in payload` (já aplicado) |
+| Callback end em 6ms com medias=1 (mídia-only não responde) | Return precoce quando text_len=0 (callback ou fluxo pulando processamento) | Early-return só se `not has_text and not has_media`; log `[PROC] Enter` para provar entrada no processamento |
