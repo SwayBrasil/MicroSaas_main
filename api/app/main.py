@@ -4,6 +4,7 @@ import json
 import jwt
 import asyncio
 import logging
+import time
 from typing import Dict, Set, Optional, List
 
 from fastapi import (
@@ -44,6 +45,9 @@ from .providers import meta as meta_provider
 from .providers import send_text as whatsapp_send_text, send_media as whatsapp_send_media
 from .providers.zapi import is_zapi_group_message
 from .realtime import hub
+
+# Rate-limit da mensagem "Recebi sua mídia" (máx. 1x a cada 2 min por número)
+_processing_msg_sent_at: Dict[str, float] = {}
 
 # -----------------------------
 # App & CORS
@@ -1361,12 +1365,16 @@ async def _process_incoming_whatsapp_message(
     first_media = medias[0] if medias else None
     
     if medias:
-        processing_msg = "📎 Recebi sua mídia. Estou analisando, um minuto..."
-        try:
-            await asyncio.to_thread(whatsapp_send_text, from_e164, processing_msg, "BOT")
-            logger.info(f"[WEBHOOK-{provider_name}] Sent processing message to {from_e164}")
-        except Exception as e:
-            logger.error(f"[WEBHOOK-{provider_name}] Error sending processing message: {str(e)}")
+        # Evita enviar "Recebi sua mídia" várias vezes seguidas (ex.: sem batching no servidor)
+        now = time.monotonic()
+        if (now - _processing_msg_sent_at.get(from_e164, 0)) > 120:  # no máximo 1x a cada 2 min por número
+            processing_msg = "📎 Recebi sua mídia. Estou analisando, um minuto..."
+            try:
+                await asyncio.to_thread(whatsapp_send_text, from_e164, processing_msg, "BOT")
+                _processing_msg_sent_at[from_e164] = now
+                logger.info(f"[WEBHOOK-{provider_name}] Sent processing message to {from_e164}")
+            except Exception as e:
+                logger.error(f"[WEBHOOK-{provider_name}] Error sending processing message: {str(e)}")
         
         from .services import media_processor
         
@@ -1518,6 +1526,14 @@ async def _process_incoming_whatsapp_message(
                     if normalized_catalog_name in catalog_files:
                         files = catalog_files[normalized_catalog_name]
                         
+                        # Rate-limit catálogo (Z-API): no máximo 1 envio por (phone, catalog_key) a cada 10 min
+                        if provider_name == "ZAPI":
+                            from .services.zapi_batcher import catalog_already_sent_recently, mark_catalog_sent
+                            if await catalog_already_sent_recently(from_e164, normalized_catalog_name):
+                                logger.info(f"[WEBHOOK-ZAPI] Catálogo {normalized_catalog_name} já enviado recentemente para {from_e164}, pulando")
+                                catalogs_sent = True
+                                continue
+                        
                         # Envia PDF
                         if "pdf" in files:
                             from urllib.parse import quote
@@ -1564,6 +1580,9 @@ async def _process_incoming_whatsapp_message(
                                 await asyncio.to_thread(whatsapp_send_media, from_e164, img_url, "image", "BOT")
                             except Exception as e:
                                 logger.error(f"[WEBHOOK-{provider_name}] ❌ Erro ao enviar imagem: {str(e)}")
+                        
+                        if provider_name == "ZAPI":
+                            await mark_catalog_sent(from_e164, normalized_catalog_name)
                     
                     catalogs_sent = True
                 except Exception as e:
@@ -2246,8 +2265,30 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
         return {"status": "error", "message": str(e)}
 
 # -----------------------------
-# Webhooks WhatsApp - Z-API
+# Webhooks WhatsApp - Z-API (batcher: resposta assíncrona após 15s de inatividade)
 # -----------------------------
+
+_zapi_batcher_instance = None
+
+async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, profile_name: str | None):
+    """Chamado pelo ZapiMessageBatcher ao dar flush do buffer (uma vez por bloco agregado)."""
+    from .db import SessionLocal
+    db = SessionLocal()
+    try:
+        _logger = logging.getLogger(__name__)
+        await _process_incoming_whatsapp_message(
+            "ZAPI", from_e164, body_text, medias, profile_name, db, _logger
+        )
+    finally:
+        db.close()
+
+def _get_zapi_batcher():
+    global _zapi_batcher_instance
+    if _zapi_batcher_instance is None:
+        from .services.zapi_batcher import ZapiMessageBatcher
+        _zapi_batcher_instance = ZapiMessageBatcher(_zapi_flush_callback)
+    return _zapi_batcher_instance
+
 @app.post("/webhooks/zapi")
 async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
     logger = logging.getLogger(__name__)
@@ -2294,151 +2335,38 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
             logger.info("[WEBHOOK-ZAPI] ⏭️ Ignoring message fromMe=true")
             return {"status": "ok", "ignored": "fromMe"}
         
-        # Extrai número do telefone - Z-API pode enviar em diferentes formatos
-        phone_digits = payload.get("phone", "") or payload.get("phoneNumber", "") or payload.get("from", "")
+        # D1) Só processar eventos com conteúdo real (texto ou mídia); ignora status/ack/typing
+        from .services.zapi_batcher import (
+            parse_zapi_payload_to_event,
+            zapi_event_fingerprint,
+            is_duplicate_event,
+            mark_event_processed,
+        )
+        parsed = parse_zapi_payload_to_event(payload)
+        if parsed is None:
+            logger.info("[WEBHOOK-ZAPI] Sem conteúdo real (texto/mídia), ignorando")
+            return {"ok": True, "ignored": "no_content"}
         
-        # Log do número bruto para debug
-        logger.info(f"[WEBHOOK-ZAPI] 🔍 Phone raw from payload: phone={payload.get('phone')}, phoneNumber={payload.get('phoneNumber')}, from={payload.get('from')}")
-        
-        # Se ainda não encontrou, tenta extrair de outros campos
-        if not phone_digits:
-            # Tenta extrair de "key" (formato: "5544999999999@s.whatsapp.net")
-            key = payload.get("key", {})
-            if isinstance(key, dict):
-                phone_digits = key.get("remoteJid", "").split("@")[0] if "@" in key.get("remoteJid", "") else ""
-                logger.info(f"[WEBHOOK-ZAPI] 🔍 Phone from key.remoteJid: {phone_digits}")
-        
-        if not phone_digits:
-            logger.warning(f"[WEBHOOK-ZAPI] ❌ No phone number found in payload")
-            logger.warning(f"[WEBHOOK-ZAPI] Available keys: {list(payload.keys())}")
-            return {"status": "error", "message": "No phone number"}
-        
-        # Remove @s.whatsapp.net se presente
-        phone_digits = phone_digits.replace("@s.whatsapp.net", "").replace("@c.us", "")
-        
-        logger.info(f"[WEBHOOK-ZAPI] 🔍 Phone digits after cleanup: {phone_digits}")
-        
-        # Converte para E.164: "5544999999999" => "+5544999999999"
-        from_e164 = "+" + phone_digits if not phone_digits.startswith("+") else phone_digits
-        
-        # Normaliza usando a função centralizada (garante formato consistente)
+        from_e164, body_text, medias, profile_name = parsed
         from_e164 = _normalize_phone(from_e164)
         
-        logger.info(f"[WEBHOOK-ZAPI] 📱 Phone extracted and normalized: {from_e164}")
-        
-        # ⚠️ BLOQUEIO ABSOLUTO: Verifica blocklist ANTES de qualquer processamento
-        is_blocked = is_blocked_number(from_e164)
-        logger.info(f"[WEBHOOK-ZAPI] 🔍 Blocklist check: number={from_e164}, is_blocked={is_blocked}")
-        if is_blocked:
+        # Blocklist
+        if is_blocked_number(from_e164):
             logger.info(f"[ZAPI][BLOCKED] Ignorado | from={from_e164} | reason=blocklist")
             return {"ok": True, "ignored": "blocked_number"}
         
-        # Extrai texto da mensagem - Z-API pode enviar em diferentes formatos
-        body_text = ""
+        # A3) Idempotência: ignorar evento duplicado (webhook retries)
+        fp = zapi_event_fingerprint(payload)
+        if await is_duplicate_event(fp):
+            logger.info(f"[ZAPI][DUP] Ignorado fingerprint={fp[:80]}...")
+            return {"ok": True, "ignored": "duplicate"}
+        await mark_event_processed(fp)
         
-        # Formato 1: payload.text.message
-        text_data = payload.get("text", {})
-        if isinstance(text_data, dict):
-            body_text = text_data.get("message", "") or text_data.get("body", "")
-        elif isinstance(text_data, str):
-            body_text = text_data
-        
-        # Formato 2: payload.message.text ou payload.message.body
-        if not body_text:
-            message_data = payload.get("message", {})
-            if isinstance(message_data, dict):
-                text_obj = message_data.get("text", {}) or message_data.get("conversation", "")
-                if isinstance(text_obj, dict):
-                    body_text = text_obj.get("message", "") or text_obj.get("body", "")
-                elif isinstance(text_obj, str):
-                    body_text = text_obj
-        
-        # Formato 3: payload.body (direto)
-        if not body_text:
-            body_text = payload.get("body", "") or payload.get("messageText", "")
-        
-        # Extrai nome do perfil
-        profile_name = (
-            payload.get("senderName") or 
-            payload.get("chatName") or 
-            payload.get("pushName") or
-            payload.get("name") or
-            None
-        )
-        
-        logger.info(f"[WEBHOOK-ZAPI] 💬 Message text: '{body_text[:100]}'")
-        if profile_name:
-            logger.info(f"[WEBHOOK-ZAPI] 👤 Profile name: {profile_name}")
-        
-        # Extrai messageId do Z-API para usar como fallback se URL do Backblaze falhar
-        zapi_message_id = (
-            payload.get("messageId") or 
-            payload.get("zaapId") or 
-            payload.get("id") or
-            payload.get("key", {}).get("id") if isinstance(payload.get("key"), dict) else None
-        )
-        
-        # Prepara lista de mídias
-        medias = []
-        
-        # Detecta áudio
-        if "audio" in payload and payload["audio"]:
-            audio_data = payload["audio"]
-            audio_url = audio_data.get("audioUrl") or audio_data.get("url")
-            if audio_url:
-                medias.append({
-                    "url": audio_url,
-                    "type": "audio",
-                    "filename": None,
-                    "mime_type": audio_data.get("mimeType") or audio_data.get("mimetype"),
-                    "zapi_message_id": zapi_message_id  # Adiciona messageId para fallback
-                })
-                logger.info(f"[WEBHOOK-ZAPI] 🎵 Audio detected: {audio_url}, messageId: {zapi_message_id}")
-        
-        # Detecta imagem
-        if "image" in payload and payload["image"]:
-            image_data = payload["image"]
-            image_url = image_data.get("imageUrl") or image_data.get("url")
-            if image_url:
-                medias.append({
-                    "url": image_url,
-                    "type": "image",
-                    "filename": None,
-                    "mime_type": image_data.get("mimeType") or image_data.get("mimetype"),
-                    "zapi_message_id": zapi_message_id  # Adiciona messageId para fallback
-                })
-                logger.info(f"[WEBHOOK-ZAPI] 🖼️ Image detected: {image_url}, messageId: {zapi_message_id}")
-        
-        # Detecta documento
-        if "document" in payload and payload["document"]:
-            doc_data = payload["document"]
-            doc_url = doc_data.get("documentUrl") or doc_data.get("url")
-            if doc_url:
-                medias.append({
-                    "url": doc_url,
-                    "type": "document",
-                    "filename": doc_data.get("fileName") or doc_data.get("filename"),
-                    "mime_type": doc_data.get("mimeType") or doc_data.get("mimetype"),
-                    "zapi_message_id": zapi_message_id  # Adiciona messageId para fallback
-                })
-                logger.info(f"[WEBHOOK-ZAPI] 📄 Document detected: {doc_url}, messageId: {zapi_message_id}")
-        
-        if medias:
-            logger.info(f"[WEBHOOK-ZAPI] 📎 Total media files: {len(medias)}")
-        
-        # Chama função reutilizável
-        logger.info(f"[WEBHOOK-ZAPI] ✅ Processing message...")
-        result = await _process_incoming_whatsapp_message(
-            provider_name="ZAPI",
-            from_e164=from_e164,
-            body_text=body_text,
-            medias=medias,
-            profile_name=profile_name,
-            db=db,
-            logger=logger
-        )
-        logger.info(f"[WEBHOOK-ZAPI] ✅ Message processed successfully: {result}")
-        return result
+        # B) Batching: adiciona ao buffer; resposta será enviada no flush (15s após inatividade)
+        batcher = _get_zapi_batcher()
+        batcher.add_event(from_e164, body_text, medias, profile_name)
+        logger.info(f"[WEBHOOK-ZAPI] Evento enfileirado para {from_e164} (batch 15s)")
+        return {"ok": True}
             
     except Exception as e:
         logger.error(f"[WEBHOOK-ZAPI] ❌ ERROR parsing webhook: {str(e)}", exc_info=True)
