@@ -2311,6 +2311,11 @@ def _get_zapi_batcher():
         )
     return _zapi_batcher_instance
 
+@app.post("/webhooks/zapi/status")
+async def zapi_webhook_status():
+    """Z-API envia status (entregue/lido etc.) aqui; aceitar para evitar 404 nos logs."""
+    return {"ok": True}
+
 @app.post("/webhooks/zapi")
 async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
     logger = logging.getLogger(__name__)
