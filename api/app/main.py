@@ -1,5 +1,6 @@
 # app/main.py
 import os
+import sys
 import json
 import jwt
 import asyncio
@@ -49,6 +50,22 @@ from .realtime import hub
 # Rate-limit da mensagem "Recebi sua mídia" (máx. 1x a cada 10 min por número, chave normalizada)
 _processing_msg_sent_at: Dict[str, float] = {}
 _PROCESSING_MSG_TTL_SECONDS = 600
+
+# -----------------------------
+# Logging: configurar explicitamente para que logger.info() da aplicação
+# (app.main, services, etc.) apareça no stdout do container.
+# Uvicorn configura apenas seus próprios loggers; o root fica em WARNING
+# e sem handler, então logs da app eram descartados.
+# Nível controlado por LOG_LEVEL (default INFO); formato com timestamp e logger name.
+# -----------------------------
+_log_level_name = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+_log_level = getattr(logging, _log_level_name, logging.INFO)
+logging.basicConfig(
+    level=_log_level,
+    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    stream=sys.stdout,
+)
 
 # -----------------------------
 # App & CORS
