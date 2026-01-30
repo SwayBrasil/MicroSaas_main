@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Awaitable
 
@@ -213,11 +214,12 @@ class ZapiMessageBatcher:
                 for m in buf.medias
             ]
             profile_name = buf.profile_name
-        # Fora do lock: processar (pode demorar)
+        # Fora do lock: processar (pode demorar). Callback é awaited no mesmo event loop.
         try:
             await self._process(phone, body_text, medias, profile_name)
         except Exception as e:
             logger.exception("[ZAPI][BATCH] Erro no flush para %s: %s", phone, e)
+            logger.error("[ZAPI][BATCH] Traceback: %s", traceback.format_exc())
 
     def schedule_flush(self, phone: str) -> None:
         """Cancela timer anterior e agenda flush em ZAPI_BATCH_WINDOW_SECONDS."""

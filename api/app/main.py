@@ -1401,30 +1401,38 @@ async def _process_incoming_whatsapp_message(
                 logger.error(f"[WEBHOOK-{provider_name}] Error sending processing message: {str(e)}")
         
         from .services import media_processor
-        
+
         for i, media in enumerate(medias):
             media_url = media.get("url")
             media_type = media.get("type", "document")
             filename = media.get("filename")
             mime_type = media.get("mime_type")
-            
-            # C) Log cada item de mídia (URL truncada)
-            _url_preview = (media_url or "")[:100] + ("..." if len(media_url or "") > 100 else "")
-            logger.info(f"[WEBHOOK-{provider_name}] media item {i+1}: url={_url_preview} type={media_type} mime={mime_type} filename={filename}")
-            
+            _url_trunc = (media_url or "")[:80] + ("..." if len(media_url or "") > 80 else "")
+
+            logger.info(
+                "[WEBHOOK-%s] Media start %s/%s type=%s mime=%s url=%s",
+                provider_name, i + 1, len(medias), media_type, mime_type or "", _url_trunc,
+            )
+
             if not media_url:
                 continue
-            
+
             logger.info(f"[WEBHOOK-{provider_name}] Processing media {i+1}/{len(medias)}: {mime_type}")
             zapi_message_id = media.get("zapi_message_id")
+            media_t0 = time.monotonic()
+            success = False
             try:
-                result = await media_processor.process_media(
-                    media_url=media_url,
-                    media_type=media_type,
-                    filename=filename,
-                    mime_type=mime_type,
-                    zapi_message_id=zapi_message_id
+                result = await asyncio.wait_for(
+                    media_processor.process_media(
+                        media_url=media_url,
+                        media_type=media_type,
+                        filename=filename,
+                        mime_type=mime_type,
+                        zapi_message_id=zapi_message_id,
+                    ),
+                    timeout=25.0,
                 )
+                success = result.get("success", False)
                 if result.get("success"):
                     content = result.get("content", "")
                     if media_type == "audio":
@@ -1436,9 +1444,21 @@ async def _process_incoming_whatsapp_message(
                 else:
                     media_context += f"\n[Erro ao processar mídia {i+1}]: {result.get('error', 'Erro desconhecido')}\n"
                     logger.error(f"[WEBHOOK-{provider_name}] Error processing media: {result.get('error')}")
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[WEBHOOK-%s] Media timeout %s/%s type=%s url=%s",
+                    provider_name, i + 1, len(medias), media_type, _url_trunc,
+                )
+                media_context += f"\n[Mídia {i+1}]: timeout ao processar (limite 25s).\n"
             except Exception as media_err:
                 logger.exception(f"[WEBHOOK-{provider_name}] Exception processing media {i+1}: {media_err}")
                 media_context += f"\n[Erro ao processar mídia {i+1}]: {str(media_err)}\n"
+            finally:
+                elapsed_ms = int((time.monotonic() - media_t0) * 1000)
+                logger.info(
+                    "[WEBHOOK-%s] Media done %s/%s success=%s elapsed_ms=%s",
+                    provider_name, i + 1, len(medias), success, elapsed_ms,
+                )
 
     # Combina texto com contexto da mídia
     full_content = body_text
@@ -1685,6 +1705,8 @@ async def _process_incoming_whatsapp_message(
     # Envia resposta final (sempre enviar algo após analisar mídia; fallback se LLM voltar vazio)
     if not reply or not reply.strip():
         logger.warning(f"[WEBHOOK-{provider_name}] Reply is empty, sending fallback")
+        if provider_name == "ZAPI":
+            logger.info("[WEBHOOK-ZAPI] Reply vazio — enviando fallback")
         reply = "Analisei suas imagens. 😊 Em que posso te ajudar? Se for comprovante de pagamento, nosso atendente confere e te retorna."
     
     if not from_e164 or not from_e164.strip():
@@ -2308,11 +2330,30 @@ async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, pro
     """Chamado pelo ZapiMessageBatcher ao dar flush do buffer (uma vez por bloco agregado)."""
     from .db import SessionLocal
     _logger = logging.getLogger(__name__)
+    t0 = time.monotonic()
+    n_medias = len(medias) if medias else 0
+    _logger.info(
+        "[ZAPI][BATCH] Callback start: to=%s text_len=%s medias=%s",
+        from_e164, len(body_text or ""), n_medias,
+    )
     db = SessionLocal()
     try:
-        await _process_incoming_whatsapp_message(
-            "ZAPI", from_e164, body_text, medias, profile_name, db, _logger
+        await asyncio.wait_for(
+            _process_incoming_whatsapp_message(
+                "ZAPI", from_e164, body_text, medias, profile_name, db, _logger
+            ),
+            timeout=45.0,
         )
+    except asyncio.TimeoutError:
+        _logger.warning(
+            "[ZAPI][BATCH] Timeout do bloco inteiro (45s) para %s — enviando fallback",
+            from_e164,
+        )
+        try:
+            fallback = "Desculpe, tive um problema ao processar. Pode tentar de novo ou falar com nosso atendente? 😊"
+            await asyncio.to_thread(whatsapp_send_text, from_e164, fallback, "BOT")
+        except Exception as send_err:
+            _logger.error("[ZAPI][BATCH] Falha ao enviar fallback após timeout: %s", send_err)
     except Exception as e:
         _logger.exception("[ZAPI][BATCH] Erro no processamento do bloco: %s", e)
         try:
@@ -2323,6 +2364,8 @@ async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, pro
             _logger.error("[ZAPI][BATCH] Falha ao enviar mensagem de fallback: %s", send_err)
     finally:
         db.close()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _logger.info("[ZAPI][BATCH] Callback end: to=%s elapsed_ms=%s", from_e164, elapsed_ms)
 
 def _get_zapi_batcher():
     global _zapi_batcher_instance
@@ -2366,13 +2409,27 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
         logger.info(f"[WEBHOOK-ZAPI] INBOUND keys: {list(payload.keys())}")
         
         # A) Extrair from_me de vários caminhos (evitar processar mensagem do próprio bot)
-        from_me = payload.get("fromMe") or payload.get("isFromMe") or payload.get("from_me")
+        # Usar checagem por chave para não transformar False em None (payload.get("fromMe") or ...)
+        from_me = None
+        if "fromMe" in payload:
+            from_me = payload["fromMe"]
+        elif "isFromMe" in payload:
+            from_me = payload["isFromMe"]
+        elif "from_me" in payload:
+            from_me = payload["from_me"]
         if from_me is None and isinstance(payload.get("data"), dict):
-            from_me = payload["data"].get("fromMe") or payload["data"].get("isFromMe")
+            if "fromMe" in payload["data"]:
+                from_me = payload["data"]["fromMe"]
+            elif "isFromMe" in payload["data"]:
+                from_me = payload["data"]["isFromMe"]
         if from_me is None and isinstance(payload.get("message"), dict):
-            from_me = payload["message"].get("fromMe") or payload["message"].get("isFromMe")
+            if "fromMe" in payload["message"]:
+                from_me = payload["message"]["fromMe"]
+            elif "isFromMe" in payload["message"]:
+                from_me = payload["message"]["isFromMe"]
         if from_me is None and isinstance(payload.get("key"), dict):
-            from_me = payload["key"].get("fromMe")
+            if "fromMe" in payload["key"]:
+                from_me = payload["key"]["fromMe"]
         logger.info(f"[WEBHOOK-ZAPI] from_me={from_me}")
         
         # B) Ignorar mensagens do próprio bot (evita loop e duplicação)
