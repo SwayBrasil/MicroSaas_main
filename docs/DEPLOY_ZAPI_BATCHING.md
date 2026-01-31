@@ -75,16 +75,21 @@ Ou seja: várias coisas juntas = **um bloco**, **uma resposta**.
    - `[ZAPI][BATCH] Callback start: to=... text_len=0 medias=1` (mídia-only)
    - **`[PROC] Enter _process_incoming_whatsapp_message: to=... text_len=0 medias=1`** — prova que o processamento foi chamado
    - `[WEBHOOK-ZAPI] Media start 1/1 type=image ...`
-   - `[WEBHOOK-ZAPI] Processing media 1/1: image`
    - `[WEBHOOK-ZAPI] Media done 1/1 success=... elapsed_ms=...` (ou `Media timeout` se URL travar)
    - `[WEBHOOK-ZAPI] Contexto para LLM: ... chars, 1 mídia(s)`
+   - `[LLM] start thread=... model=... text_len=... medias=...`
    - `[WEBHOOK-ZAPI] Processing LLM for thread ...`
+   - (httpx POST chat/completions 200 OK)
+   - `[LLM] done thread=... reply_len=...`
    - `[WEBHOOK-ZAPI] LLM reply generated ...` (ou `Reply vazio — enviando fallback`)
-   - `[WEBHOOK-ZAPI] Sending reply to ...` (ou fallback)
+   - `[SEND] start to=... reply_len=...`
+   - `[WEBHOOK-ZAPI] Sending reply to ...`
+   - `[ZAPI][BOT] → ...` (print do provider)
+   - `[SEND] done to=...`
    - `[ZAPI][BATCH] Callback processed ok`
    - `[ZAPI][BATCH] Callback end: to=... elapsed_ms=...`
 
-   **Critério de sucesso:** Nunca deve acontecer `Callback end elapsed_ms<50` com `medias>0` sem aparecer `[PROC] Enter...` (isso indicaria return precoce; com o fix, callback só retorna cedo quando não há texto nem mídia).
+   **Critério de sucesso:** (1) Nunca deve acontecer `Callback end elapsed_ms<50` com `medias>0` sem aparecer `[PROC] Enter...`. (2) Nunca deve acontecer `Callback end` antes de `[LLM] done` e `[SEND] done` — se acontecer, o fluxo pós-LLM está retornando antes do envio (takeover, return precoce ou await faltando).
 
 ---
 
@@ -123,3 +128,4 @@ docker compose build --no-cache thatamimos-api && docker compose up -d thatamimo
 | Flush acontece mas não aparece Contexto/LLM/Sending reply | Download ou análise de mídia travando sem timeout | Timeout 25s por mídia + 45s no bloco + fallback (já aplicado) |
 | from_me aparece None quando é false | Uso de `payload.get("fromMe") or ...` (falsy) | Parse por chave `"fromMe" in payload` (já aplicado) |
 | Callback end em 6ms com medias=1 (mídia-only não responde) | Return precoce quando text_len=0 (callback ou fluxo pulando processamento) | Early-return só se `not has_text and not has_media`; log `[PROC] Enter` para provar entrada no processamento |
+| OpenAI 200 OK mas não aparece Sending reply / [ZAPI][BOT] | Callback end antes do httpx = fire-and-forget ou return antes do envio | Logs `[LLM] start/done` e `[SEND] start/done`; `await run_llm` + `await to_thread(whatsapp_send_text)`; timeout 30s LLM + 15s send; nunca `Callback end` antes de `[SEND] done` |
