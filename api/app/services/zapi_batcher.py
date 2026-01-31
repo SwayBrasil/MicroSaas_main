@@ -191,7 +191,8 @@ class ZapiMessageBatcher:
     async def _run_flush(self, phone: str) -> None:
         lock = await self._lock_for(phone)
         async with lock:
-            self._cancel_timer(phone)
+            # Clear our own task reference so we don't cancel ourselves (we ARE the timer).
+            self._timers[phone] = None
             buf = self._buffers.pop(phone, None)
             if not buf:
                 return
