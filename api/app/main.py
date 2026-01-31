@@ -1500,7 +1500,10 @@ async def _process_incoming_whatsapp_message(
     )
 
     if getattr(t, "human_takeover", False):
-        logger.info(f"[WEBHOOK-{provider_name}] Thread {t.id} in human takeover, skipping LLM")
+        logger.info(
+            "[WEBHOOK-%s] Thread %s in human takeover (antes da LLM) — skipping LLM e envio",
+            provider_name, t.id,
+        )
         return {"status": "ok", "skipped_llm": True}
 
     hist = [
@@ -1509,9 +1512,22 @@ async def _process_incoming_whatsapp_message(
     ]
     logger.info(f"[WEBHOOK-{provider_name}] Processing LLM for thread {t.id}, history length: {len(hist)}")
 
+    _model = os.getenv("OPENAI_MODEL", "default")
+    n_medias = len(medias) if medias else 0
+    logger.info(
+        "[LLM] start thread=%s model=%s text_len=%d medias=%d",
+        t.id, _model, len((full_content or "")), n_medias,
+    )
     await _broadcast(t.id, {"type": "assistant.typing.start"})
     try:
-        reply = await run_llm(full_content, thread_history=hist, takeover=False)
+        reply = await asyncio.wait_for(
+            run_llm(full_content, thread_history=hist, takeover=False),
+            timeout=30.0,
+        )
+        logger.info(
+            "[LLM] done thread=%s reply_len=%d",
+            t.id, len((reply or "")),
+        )
         logger.info(f"[WEBHOOK-{provider_name}] LLM reply generated, length: {len(reply)} chars")
         
         # Detecta catálogos
@@ -1687,17 +1703,36 @@ async def _process_incoming_whatsapp_message(
             reply = '\n'.join(filtered_lines)
             reply = re.sub(r'\n\s*\n+', '\n\n', reply).strip()
         
+    except asyncio.TimeoutError:
+        logger.warning("[LLM] timeout thread=%s — usando fallback", t.id)
+        reply = "Desculpe, estou demorando mais que o esperado. Pode tentar de novo? 🙂"
+        logger.info("[LLM] done thread=%s reply_len=%d (timeout fallback)", t.id, len((reply or "")))
     except Exception as e:
         logger.error(f"[WEBHOOK-{provider_name}] Error generating LLM reply: {str(e)}", exc_info=True)
         reply = "Desculpe, ocorreu um erro ao processar sua mensagem. Por favor, tente novamente."
-    
+        logger.info("[LLM] done thread=%s reply_len=%d (fallback)", t.id, len((reply or "")))
+
     await _broadcast(t.id, {"type": "assistant.typing.stop"})
 
     # 🔒 VERIFICAÇÃO FINAL: Revalida takeover antes de enviar resposta
     # Isso previne race conditions onde o takeover foi ativado durante o processamento
     db.refresh(t)  # Atualiza o objeto do banco para pegar o estado mais recente
     if getattr(t, "human_takeover", False):
-        logger.info(f"[WEBHOOK-{provider_name}] ⚠️ Thread {t.id} takeover ativado durante processamento, cancelando envio")
+        logger.info(
+            "[WEBHOOK-%s] ⚠️ Thread %s takeover ativado durante processamento — enviando aviso ao usuário (não enviando resposta da IA)",
+            provider_name, t.id,
+        )
+        # Sempre enviar algo ao usuário: aviso de que atendente assumiu (evita "IA não responde")
+        if from_e164 and from_e164.strip():
+            phone_to_send = from_e164.strip()
+            if not phone_to_send.startswith("+"):
+                phone_to_send = "+" + phone_to_send.lstrip("+")
+            try:
+                msg_takeover = "Um atendente está assumindo esta conversa. Em instantes você será atendido. 😊"
+                await asyncio.to_thread(whatsapp_send_text, phone_to_send, msg_takeover, "BOT")
+                logger.info("[SEND] done to=%s (takeover aviso)", phone_to_send)
+            except Exception as send_err:
+                logger.warning("[WEBHOOK-%s] Falha ao enviar aviso de takeover: %s", provider_name, send_err)
         return {"status": "ok", "skipped_llm": True, "reason": "takeover_activated_during_processing"}
 
     m_assist = Message(thread_id=t.id, role="assistant", content=reply)
@@ -1726,16 +1761,32 @@ async def _process_incoming_whatsapp_message(
         phone_to_send = "+" + phone_to_send.lstrip("+")
     
     try:
+        logger.info("[SEND] start to=%s reply_len=%d", phone_to_send, len((reply or "")))
         logger.info(f"[WEBHOOK-{provider_name}] Sending reply to {phone_to_send}: {reply[:50]}...")
-        await asyncio.to_thread(whatsapp_send_text, phone_to_send, reply, "BOT")
+        await asyncio.wait_for(
+            asyncio.to_thread(whatsapp_send_text, phone_to_send, reply, "BOT"),
+            timeout=15.0,
+        )
+        logger.info("[SEND] done to=%s", phone_to_send)
         logger.info(f"[WEBHOOK-{provider_name}] ✅ Message sent successfully")
+    except asyncio.TimeoutError:
+        logger.error("[SEND] failed to=%s error=timeout (15s)", phone_to_send)
+        logger.error(f"[WEBHOOK-{provider_name}] ❌ Timeout enviando resposta")
+        try:
+            error_msg = "Desculpe, houve um problema técnico. Nossa equipe foi notificada."
+            await asyncio.to_thread(whatsapp_send_text, phone_to_send, error_msg, "BOT")
+            logger.info("[SEND] done to=%s (fallback)", phone_to_send)
+        except Exception send_fail:
+            logger.error(f"[WEBHOOK-{provider_name}] Failed to send error message too: %s", send_fail)
     except Exception as e:
+        logger.error("[SEND] failed to=%s error=%s", phone_to_send, e, exc_info=True)
         logger.error(f"[WEBHOOK-{provider_name}] ❌ Error sending reply: {str(e)}", exc_info=True)
         try:
             error_msg = "Desculpe, houve um problema técnico. Nossa equipe foi notificada."
             await asyncio.to_thread(whatsapp_send_text, phone_to_send, error_msg, "BOT")
-        except:
-            logger.error(f"[WEBHOOK-{provider_name}] Failed to send error message too")
+            logger.info("[SEND] done to=%s (fallback)", phone_to_send)
+        except Exception send_fail:
+            logger.error(f"[WEBHOOK-{provider_name}] Failed to send error message too: %s", send_fail)
     
     return {"status": "ok"}
 
