@@ -1776,7 +1776,7 @@ async def _process_incoming_whatsapp_message(
             error_msg = "Desculpe, houve um problema técnico. Nossa equipe foi notificada."
             await asyncio.to_thread(whatsapp_send_text, phone_to_send, error_msg, "BOT")
             logger.info("[SEND] done to=%s (fallback)", phone_to_send)
-        except Exception send_fail:
+        except Exception as send_fail:
             logger.error(f"[WEBHOOK-{provider_name}] Failed to send error message too: %s", send_fail)
     except Exception as e:
         logger.error("[SEND] failed to=%s error=%s", phone_to_send, e, exc_info=True)
@@ -1785,7 +1785,7 @@ async def _process_incoming_whatsapp_message(
             error_msg = "Desculpe, houve um problema técnico. Nossa equipe foi notificada."
             await asyncio.to_thread(whatsapp_send_text, phone_to_send, error_msg, "BOT")
             logger.info("[SEND] done to=%s (fallback)", phone_to_send)
-        except Exception send_fail:
+        except Exception as send_fail:
             logger.error(f"[WEBHOOK-{provider_name}] Failed to send error message too: %s", send_fail)
     
     return {"status": "ok"}
