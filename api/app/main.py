@@ -1518,8 +1518,12 @@ async def _process_incoming_whatsapp_message(
         "[LLM] start thread=%s model=%s text_len=%d medias=%d",
         t.id, _model, len((full_content or "")), n_medias,
     )
-    await _broadcast(t.id, {"type": "assistant.typing.start"})
     try:
+        await _broadcast(t.id, {"type": "assistant.typing.start"})
+    except Exception as broadcast_err:
+        logger.warning("[WEBHOOK-%s] Broadcast typing.start falhou (ignorando): %s", provider_name, broadcast_err)
+    try:
+        logger.info("[LLM] awaiting OpenAI thread=%s", t.id)
         reply = await asyncio.wait_for(
             run_llm(full_content, thread_history=hist, takeover=False),
             timeout=30.0,
@@ -1712,7 +1716,10 @@ async def _process_incoming_whatsapp_message(
         reply = "Desculpe, ocorreu um erro ao processar sua mensagem. Por favor, tente novamente."
         logger.info("[LLM] done thread=%s reply_len=%d (fallback)", t.id, len((reply or "")))
 
-    await _broadcast(t.id, {"type": "assistant.typing.stop"})
+    try:
+        await _broadcast(t.id, {"type": "assistant.typing.stop"})
+    except Exception as broadcast_err:
+        logger.warning("[WEBHOOK-%s] Broadcast typing.stop falhou (ignorando): %s", provider_name, broadcast_err)
 
     # 🔒 VERIFICAÇÃO FINAL: Revalida takeover antes de enviar resposta
     # Isso previne race conditions onde o takeover foi ativado durante o processamento
@@ -2423,6 +2430,7 @@ async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, pro
             _logger.error("[ZAPI][BATCH] Falha ao enviar fallback após timeout: %s", send_err)
     except Exception as e:
         _logger.exception("[ZAPI][BATCH] Erro no processamento do bloco: %s", e)
+        _logger.error("[ZAPI][BATCH] Exception type=%s repr=%s", type(e).__name__, repr(e))
         try:
             fallback = "Desculpe, tive um problema ao processar. Pode tentar de novo ou falar com nosso atendente? 😊"
             _logger.info("[WEBHOOK-ZAPI] Sending fallback (exception) to %s", from_e164)
