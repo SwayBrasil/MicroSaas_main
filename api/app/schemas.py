@@ -26,6 +26,7 @@ class MessageRead(BaseModel):
     role: str
     content: str
     created_at: datetime
+    is_human: Optional[bool] = None  # true = atendente humano
     # Campos de mídia (opcionais)
     media_url: Optional[str] = None
     media_type: Optional[str] = None  # "audio", "image", "document"

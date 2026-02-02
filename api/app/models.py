@@ -53,7 +53,8 @@ class Message(Base):
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, server_default=func.now())
     is_human = Column(Boolean, default=False, nullable=False)  # Para mensagens enviadas por humanos
-    
+    external_id = Column(String(255), nullable=True)  # ID Z-API para dedup (messageId/zaapId)
+
     # Campos de mídia (opcionais)
     media_url = Column(Text, nullable=True)  # URL da mídia original
     media_type = Column(String(32), nullable=True)  # "audio", "image", "document"

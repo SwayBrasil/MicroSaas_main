@@ -265,6 +265,30 @@ class ZapiMessageBatcher:
         buf.last_updated = time.monotonic()
         self.schedule_flush(phone)
 
+    def cancel_flush_and_clear(self, phone: str) -> None:
+        """
+        Cancela timer ativo e limpa buffer para o phone.
+        Idempotente: seguro chamar várias vezes.
+        """
+        phone = phone.strip()
+        self._cancel_timer(phone)
+        if phone in self._buffers:
+            self._buffers.pop(phone, None)
+            logger.info("[ZAPI][BATCH] cancel_flush_and_clear: phone=%s", phone)
+
+
+# Registry global para acesso ao batcher (evita ciclo main <-> takeover)
+_batcher_instance: ZapiMessageBatcher | None = None
+
+
+def register_batcher(batcher: ZapiMessageBatcher) -> None:
+    global _batcher_instance
+    _batcher_instance = batcher
+
+
+def get_batcher() -> ZapiMessageBatcher | None:
+    return _batcher_instance
+
 
 def parse_zapi_payload_to_event(payload: dict) -> tuple[str, str, list[dict], str | None] | None:
     """

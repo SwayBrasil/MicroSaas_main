@@ -8,6 +8,7 @@ from app.auth import get_current_user
 
 # ✅ provider WhatsApp (facade - Z-API ou Twilio)
 from app.providers import send_text as whatsapp_send_text
+from app.services.zapi_batcher import get_batcher
 
 router = APIRouter(prefix="/threads", tags=["takeover"])
 
@@ -32,9 +33,11 @@ def human_reply(thread_id: int, body: HumanReplyBody,
 
     # 1) salva no histórico (marcado como mensagem humana)
     msg = Message(thread_id=t.id, role="assistant", content=body.content, is_human=True)
-    db.add(msg); db.commit(); db.refresh(msg)
+    db.add(msg)
+    t.human_takeover = True
+    db.commit(); db.refresh(msg); db.refresh(t)
 
-    # 2) envia para o cliente via Twilio
+    # 2) envia para o cliente via WhatsApp
     phone = (t.external_user_phone or "").strip()
     if not phone:
         print(f"[HUMAN-REPLY] thread {t.id} sem external_user_phone; nada enviado")
@@ -47,5 +50,13 @@ def human_reply(thread_id: int, body: HumanReplyBody,
     except Exception as e:
         print(f"[HUMAN-REPLY][WHATSAPP][ERROR] thread={t.id} to={phone} err={e}")
         sent = False
+
+    # 3) Cancelar batcher para impedir resposta da IA
+    batcher = get_batcher()
+    if batcher:
+        phone_e164 = phone.replace("whatsapp:", "").strip()
+        if phone_e164 and not phone_e164.startswith("+"):
+            phone_e164 = "+" + phone_e164
+        batcher.cancel_flush_and_clear(phone_e164)
 
     return {"ok": True, "message_id": msg.id, "sent": sent}

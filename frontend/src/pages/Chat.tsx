@@ -441,7 +441,7 @@ function Sidebar({
 /** Bolha de mensagem */
 function Bubble({ m, isMobile, thread }: { m: UIMessage; isMobile?: boolean; thread?: Thread }) {
   const isUser = m.role === "user";
-  const assistantLabel = (m as any).is_human ? "Assistente (Humano)" : "Assistente";
+  const assistantLabel = (m as any).is_human ? "Atendente" : "IA";
   
   // Para mensagens do usuário, tenta pegar o nome do contato
   let userLabel = "Usuário";

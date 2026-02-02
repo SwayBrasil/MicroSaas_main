@@ -330,6 +330,25 @@ def _fix_messages_media_columns(db: Session) -> None:
     """))
     db.commit()
 
+def _fix_messages_external_id(db: Session) -> None:
+    """
+    Garante a coluna messages.external_id (VARCHAR) para dedup com Z-API.
+    Idempotente: pode rodar várias vezes.
+    """
+    db.execute(text("""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_name = 'messages' AND column_name = 'external_id'
+            ) THEN
+                ALTER TABLE messages ADD COLUMN external_id VARCHAR(255) NULL;
+            END IF;
+        END $$;
+    """))
+    db.commit()
+
 def _fix_contacts_table(db: Session) -> None:
     """
     Garante que a tabela contacts tenha todas as colunas necessárias.
@@ -674,6 +693,7 @@ def seed_user_and_migrate():
         _fix_threads_meta(db)
         _fix_messages_is_human(db)
         _fix_messages_media_columns(db)  # Garante colunas de mídia em messages
+        _fix_messages_external_id(db)  # external_id para dedup Z-API
         _fix_contacts_table(db)  # Garante que contacts tenha todas as colunas
         _update_existing_contacts(db)  # Atualiza contatos existentes
         
@@ -1124,6 +1144,7 @@ def get_messages(
             role=m.role,
             content=m.content,
             created_at=m.created_at,
+            is_human=getattr(m, "is_human", False),
             media_url=m.media_url,
             media_type=m.media_type,
             media_filename=m.media_filename,
@@ -1211,6 +1232,7 @@ async def send_message(
                 "role": m_assist.role,
                 "content": m_assist.content,
                 "created_at": m_assist.created_at.isoformat(),
+                "is_human": getattr(m_assist, "is_human", False),
             },
         },
     )
@@ -1749,7 +1771,16 @@ async def _process_incoming_whatsapp_message(
 
     await _broadcast(
         t.id,
-        {"type": "message.created", "message": {"id": m_assist.id, "role": "assistant", "content": reply}},
+        {
+            "type": "message.created",
+            "message": {
+                "id": m_assist.id,
+                "role": "assistant",
+                "content": reply,
+                "created_at": m_assist.created_at.isoformat() if m_assist.created_at else None,
+                "is_human": getattr(m_assist, "is_human", False),
+            },
+        },
     )
 
     # Envia resposta final (sempre enviar algo após analisar mídia; fallback se LLM voltar vazio)
@@ -1980,7 +2011,16 @@ async def meta_webhook(req: Request, db: Session = Depends(get_db)):
 
     await _broadcast(
         t.id,
-        {"type": "message.created", "message": {"id": m_assist.id, "role": "assistant", "content": reply}},
+        {
+            "type": "message.created",
+            "message": {
+                "id": m_assist.id,
+                "role": "assistant",
+                "content": reply,
+                "created_at": m_assist.created_at.isoformat() if m_assist.created_at else None,
+                "is_human": getattr(m_assist, "is_human", False),
+            },
+        },
     )
 
     await meta_provider.send_text(from_, reply)
@@ -2445,8 +2485,13 @@ async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, pro
 def _get_zapi_batcher():
     global _zapi_batcher_instance
     if _zapi_batcher_instance is None:
-        from .services.zapi_batcher import ZapiMessageBatcher, ZAPI_BATCH_WINDOW_SECONDS
+        from .services.zapi_batcher import (
+            ZapiMessageBatcher,
+            ZAPI_BATCH_WINDOW_SECONDS,
+            register_batcher,
+        )
         _zapi_batcher_instance = ZapiMessageBatcher(_zapi_flush_callback)
+        register_batcher(_zapi_batcher_instance)
         logging.getLogger(__name__).info(
             "[ZAPI] Batching ativado: janela=%ds — várias msgs/mídias = 1 resposta",
             ZAPI_BATCH_WINDOW_SECONDS,
@@ -2507,10 +2552,123 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
                 from_me = payload["key"]["fromMe"]
         logger.info(f"[WEBHOOK-ZAPI] from_me={from_me}")
         
-        # B) Ignorar mensagens do próprio bot (evita loop e duplicação)
+        # fromApi: true = enviada via API (bot); false/ausente = humano pelo celular
+        from_api = payload.get("fromApi", payload.get("from_api", False))
+        logger.info(f"[WEBHOOK-ZAPI] fromApi={from_api}")
+        
+        # B) fromMe=true + fromApi=true → bot enviou via API → ignorar (já salva antes)
+        if from_me and from_api:
+            logger.info("[WEBHOOK-ZAPI] Ignoring fromMe+fromApi event (bot)")
+            return {"status": "ok", "ignored": "fromMe_fromApi"}
+        
+        # B') fromMe=true + !fromApi → HUMANO escreveu pelo celular
         if from_me:
-            logger.info("[WEBHOOK-ZAPI] Ignoring fromMe event")
-            return {"status": "ok", "ignored": "fromMe"}
+            from .services.zapi_batcher import (
+                parse_zapi_payload_to_event,
+                zapi_event_fingerprint,
+                is_duplicate_event,
+                mark_event_processed,
+                get_batcher,
+            )
+            parsed = parse_zapi_payload_to_event(payload)
+            if parsed is None:
+                logger.info("[WEBHOOK-ZAPI] fromMe sem conteúdo real, ignorando")
+                return {"ok": True, "ignored": "fromMe_no_content"}
+            client_e164, body_text, medias, _ = parsed
+            client_e164 = _normalize_phone(client_e164)
+            # Dedup
+            fp = zapi_event_fingerprint(payload)
+            if await is_duplicate_event(fp):
+                logger.info(f"[WEBHOOK-ZAPI] fromMe DUP fingerprint={fp[:80]}...")
+                return {"ok": True, "ignored": "duplicate"}
+            await mark_event_processed(fp)
+            # Resolver thread
+            owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
+            owner = db.query(User).filter(User.email == owner_email).first()
+            if not owner:
+                owner = User(email=owner_email, password_hash=hash_password("Admin"))
+                db.add(owner)
+                db.commit()
+                db.refresh(owner)
+            t = (
+                db.query(Thread)
+                .filter(Thread.user_id == owner.id, Thread.external_user_phone == client_e164)
+                .order_by(Thread.id.desc())
+                .first()
+            )
+            if not t:
+                all_threads = (
+                    db.query(Thread)
+                    .filter(Thread.user_id == owner.id, Thread.external_user_phone.isnot(None))
+                    .all()
+                )
+                for thread in all_threads:
+                    if thread.external_user_phone and _normalize_phone(thread.external_user_phone) == client_e164:
+                        t = thread
+                        break
+            if not t:
+                t = Thread(
+                    user_id=owner.id,
+                    title=f"WhatsApp {client_e164[-4:]}",
+                    external_user_phone=client_e164,
+                    meta={"wa_id": client_e164, "phone": client_e164},
+                )
+                db.add(t)
+                db.commit()
+                db.refresh(t)
+            # human_takeover = true
+            t.human_takeover = True
+            db.commit()
+            db.refresh(t)
+            # Cancelar batcher
+            batcher = get_batcher()
+            if batcher:
+                batcher.cancel_flush_and_clear(client_e164)
+            # Conteúdo: texto + mídias (simplificado)
+            first_media = medias[0] if medias else None
+            content = body_text or ""
+            if medias:
+                for m in medias:
+                    tipe = m.get("type", "document")
+                    content += f"\n[Mídia: {tipe}]"
+                content = content.strip()
+            if not content:
+                content = "[Mídia enviada]"
+            zapi_msg_id = (
+                payload.get("messageId")
+                or payload.get("zaapId")
+                or payload.get("id")
+                or (isinstance(payload.get("key"), dict) and (payload.get("key") or {}).get("id"))
+            )
+            m_assist = Message(
+                thread_id=t.id,
+                role="assistant",
+                content=content,
+                is_human=True,
+                external_id=str(zapi_msg_id) if zapi_msg_id else None,
+                media_url=first_media.get("url") if first_media else None,
+                media_type=first_media.get("type") if first_media else None,
+                media_filename=first_media.get("filename") if first_media else None,
+                media_mime_type=first_media.get("mime_type") if first_media else None,
+            )
+            db.add(m_assist)
+            db.commit()
+            db.refresh(m_assist)
+            await _broadcast(
+                t.id,
+                {
+                    "type": "message.created",
+                    "message": {
+                        "id": m_assist.id,
+                        "role": "assistant",
+                        "content": m_assist.content,
+                        "created_at": m_assist.created_at.isoformat() if m_assist.created_at else None,
+                        "is_human": True,
+                    },
+                },
+            )
+            logger.info("[WEBHOOK-ZAPI] fromMe humano: msg salva thread=%s is_human=True", t.id)
+            return {"ok": True, "human_from_me": True}
         
         # ⚠️ BLOQUEIO ABSOLUTO: Ignora mensagens de grupos ANTES de qualquer processamento
         if is_zapi_group_message(payload):
