@@ -182,6 +182,19 @@ async def all_exception_handler(request: Request, exc: Exception):
 def health():
     return {"ok": True}
 
+@app.get("/debug/no-automation")
+def debug_no_automation(reload: bool = False):
+    """Lista de números sem automação (human-only)."""
+    if reload:
+        _load_no_automation(force_reload=True)
+    env_val = os.getenv("WHATSAPP_NO_AUTOMATION_E164", "").strip()
+    return {
+        "no_automation_loaded": _NO_AUTOMATION_LOADED,
+        "no_automation_size": len(_NO_AUTOMATION_SET),
+        "no_automation_numbers": sorted(list(_NO_AUTOMATION_SET)),
+        "env_var_raw": env_val[:200] + "..." if len(env_val) > 200 else env_val,
+    }
+
 @app.get("/debug/blocklist")
 def debug_blocklist(reload: bool = False):
     """
@@ -684,8 +697,9 @@ def _update_existing_contacts(db: Session) -> None:
 
 @app.on_event("startup")
 def seed_user_and_migrate():
-    # Carrega blocklist de números bloqueados
+    # Carrega blocklist e lista no-automation
     _load_blocklist()
+    _load_no_automation()
     
     db = SessionLocal()
     try:
@@ -1528,6 +1542,62 @@ async def _process_incoming_whatsapp_message(
         )
         return {"status": "ok", "skipped_llm": True}
 
+    # Números em NO_AUTOMATION: sem IA, sem catálogo, só humano
+    if is_no_automation_number(from_e164):
+        logger.info(
+            "[WEBHOOK-%s] Número %s em NO_AUTOMATION — human_takeover=true, sem IA",
+            provider_name, from_e164,
+        )
+        t.human_takeover = True
+        db.commit()
+        db.refresh(t)
+        from .services.zapi_batcher import get_batcher
+        batcher = get_batcher()
+        if batcher:
+            batcher.cancel_flush_and_clear(from_e164)
+        return {"status": "ok", "skipped_llm": True, "reason": "no_automation"}
+
+    # Exceção: convite de casamento = sempre humano
+    if _user_mentions_wedding(full_content):
+        logger.info(
+            "[WEBHOOK-%s] Cliente mencionou casamento — human_takeover=true, sem catálogo",
+            provider_name,
+        )
+        t.human_takeover = True
+        db.commit()
+        db.refresh(t)
+        msg_wedding = (
+            "Fazemos sim convites de casamento 😊\n"
+            "Esse atendimento é feito diretamente com uma atendente humana.\n"
+            "Vou chamar alguém para te ajudar."
+        )
+        try:
+            await asyncio.to_thread(whatsapp_send_text, from_e164, msg_wedding, "BOT")
+        except Exception as send_err:
+            logger.warning("[WEBHOOK-%s] Falha ao enviar msg casamento: %s", provider_name, send_err)
+        m_assist = Message(thread_id=t.id, role="assistant", content=msg_wedding, is_human=False)
+        db.add(m_assist)
+        db.commit()
+        db.refresh(m_assist)
+        await _broadcast(
+            t.id,
+            {
+                "type": "message.created",
+                "message": {
+                    "id": m_assist.id,
+                    "role": "assistant",
+                    "content": msg_wedding,
+                    "created_at": m_assist.created_at.isoformat() if m_assist.created_at else None,
+                    "is_human": False,
+                },
+            },
+        )
+        from .services.zapi_batcher import get_batcher
+        batcher = get_batcher()
+        if batcher:
+            batcher.cancel_flush_and_clear(from_e164)
+        return {"status": "ok", "skipped_llm": True, "reason": "wedding_human"}
+
     hist = [
         {"role": m.role, "content": m.content}
         for m in db.query(Message).filter(Message.thread_id == t.id).order_by(Message.id.asc()).all()
@@ -1556,7 +1626,8 @@ async def _process_incoming_whatsapp_message(
         )
         logger.info(f"[WEBHOOK-{provider_name}] LLM reply generated, length: {len(reply)} chars")
         
-        # Detecta catálogos
+        # Detecta catálogos — SOMENTE quando a LLM usa o marcador [ENVIAR_CATALOGO:...]
+        # SEM fallback por palavras-chave (evita envio indevido)
         import re
         catalog_pattern = r'\[ENVIAR_CATALOGO\s*:\s*(agendas_femininas|agendas|femininas|velas_aromatizadores|velas|aromatizadores)\s*\]'
         catalog_matches = re.findall(catalog_pattern, reply, re.IGNORECASE)
@@ -1570,30 +1641,6 @@ async def _process_incoming_whatsapp_message(
                 else:
                     normalized.append("agendas_femininas")
             catalog_matches = list(set(normalized))
-        
-        # Fallback: detecta palavras-chave
-        if not catalog_matches:
-            user_message_lower = full_content.lower()
-            catalog_keywords_agendas = [
-                "catalogo", "catálogo", "pdf", "agenda", "agendas", "feminina", "femininas",
-                "modelo", "modelos", "capa", "capas"
-            ]
-            catalog_keywords_velas = [
-                "vela", "velas", "aromatizador", "aromatizadores", "aroma"
-            ]
-            
-            has_agendas_request = any(keyword in user_message_lower for keyword in catalog_keywords_agendas)
-            has_velas_request = any(keyword in user_message_lower for keyword in catalog_keywords_velas)
-            
-            if has_velas_request:
-                catalog_matches = ["velas_aromatizadores"]
-            elif has_agendas_request:
-                catalog_matches = ["agendas_femininas"]
-            else:
-                generic_keywords = ["ver o", "quero ver", "pode me mandar", "enviar", "mandar", "quero o", "manda", "envia"]
-                has_generic_request = any(keyword in user_message_lower for keyword in generic_keywords)
-                if has_generic_request:
-                    catalog_matches = ["agendas_femininas"]
         
         # Remove marcador da resposta
         reply = re.sub(catalog_pattern, '', reply).strip()
@@ -2061,6 +2108,13 @@ def _normalize_phone(phone: str) -> str:
 _BLOCKLIST_SET: Set[str] = set()
 _BLOCKLIST_LOADED: bool = False
 
+# -----------------------------
+# Lista de números SEM automação (human-only: Sabrina, Alana Moraes, etc)
+# Números nesta lista: sem IA, sem catálogo, sem vendas automáticas
+# -----------------------------
+_NO_AUTOMATION_SET: Set[str] = set()
+_NO_AUTOMATION_LOADED: bool = False
+
 def _load_blocklist(force_reload: bool = False):
     """
     Carrega a blocklist de números do ambiente e normaliza para E.164.
@@ -2164,6 +2218,47 @@ def is_blocked_number(from_e164: str) -> bool:
             logger.debug(f"[BLOCKLIST] Exemplo de números na blocklist: {sample}")
     
     return is_blocked
+
+
+def _load_no_automation(force_reload: bool = False):
+    """Carrega lista de números que vão direto para humano (sem IA)."""
+    global _NO_AUTOMATION_SET, _NO_AUTOMATION_LOADED
+    if _NO_AUTOMATION_LOADED and not force_reload:
+        return
+    env_val = os.getenv("WHATSAPP_NO_AUTOMATION_E164", "").strip()
+    if not env_val:
+        _NO_AUTOMATION_SET = set()
+    else:
+        numbers = [n.strip() for n in env_val.split(",") if n.strip()]
+        _NO_AUTOMATION_SET = {_normalize_phone(n) for n in numbers if _normalize_phone(n)}
+    _NO_AUTOMATION_LOADED = True
+    if _NO_AUTOMATION_SET:
+        logging.getLogger("uvicorn.error").info(
+            f"[NO_AUTOMATION] {len(_NO_AUTOMATION_SET)} números: atendimento só humano"
+        )
+
+
+def is_no_automation_number(from_e164: str) -> bool:
+    """True se o número deve ir direto para humano (sem IA, sem catálogo)."""
+    if not from_e164:
+        return False
+    if not _NO_AUTOMATION_LOADED:
+        _load_no_automation()
+    return _normalize_phone(from_e164) in _NO_AUTOMATION_SET
+
+
+def _user_mentions_wedding(content: str) -> bool:
+    """True se o cliente menciona convite de casamento / casamento."""
+    if not content or not isinstance(content, str):
+        return False
+    lower = content.lower()
+    keywords = [
+        "convite de casamento", "convite casamento", "convites de casamento",
+        "convite para casamento", "casamento", "convite personalizado",
+        "convite especial", "convite de bodas", "convites casamento"
+    ]
+    return any(kw in lower for kw in keywords)
+
 
 @app.head("/resources/{filename:path}")
 @app.get("/resources/{filename:path}")
