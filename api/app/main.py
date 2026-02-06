@@ -28,6 +28,8 @@ from sqlalchemy.orm import Session
 
 from pydantic import BaseModel
 
+from datetime import datetime, timezone
+
 from .db import get_db, engine, SessionLocal
 from .models import Base, User, Thread, Message, Contact, ContactTag, ContactNote, ContactReminder
 from .schemas import (
@@ -50,6 +52,14 @@ from .realtime import hub
 # Rate-limit da mensagem "Recebi sua mídia" (máx. 1x a cada 10 min por número, chave normalizada)
 _processing_msg_sent_at: Dict[str, float] = {}
 _PROCESSING_MSG_TTL_SECONDS = 600
+
+# Mensagem de apresentação enviada na primeira interação do dia (cliente pediu texto fixo)
+WELCOME_MESSAGE_FIRST_DAY = (
+    "Oi! Seja bem-vindo(a) ao atendimento virtual da Thata Mimos Personalizados!\n\n"
+    "Me conta rapidinho o que você precisa hoje — agendas, cadernos, planners, caixas "
+    "cartonadas, caderneta de vacina, fichários ou velas artesanais? Ou é para falar de "
+    "algum pedido já feito?"
+)
 
 # -----------------------------
 # Logging: configurar explicitamente para que logger.info() da aplicação
@@ -1598,6 +1608,32 @@ async def _process_incoming_whatsapp_message(
             batcher.cancel_flush_and_clear(from_e164)
         return {"status": "ok", "skipped_llm": True, "reason": "wedding_human"}
 
+    # Primeira interação do dia: enviar mensagem de apresentação fixa (cliente pediu que a IA mande essa mensagem)
+    if _is_first_interaction_of_day(db, t.id):
+        logger.info("[WEBHOOK-%s] Primeira interação do dia na thread %s — enviando mensagem de boas-vindas", provider_name, t.id)
+        try:
+            await asyncio.to_thread(whatsapp_send_text, from_e164, WELCOME_MESSAGE_FIRST_DAY, "BOT")
+        except Exception as send_err:
+            logger.warning("[WEBHOOK-%s] Falha ao enviar mensagem de boas-vindas: %s", provider_name, send_err)
+        m_welcome = Message(thread_id=t.id, role="assistant", content=WELCOME_MESSAGE_FIRST_DAY, is_human=False)
+        db.add(m_welcome)
+        db.commit()
+        db.refresh(m_welcome)
+        await _broadcast(
+            t.id,
+            {
+                "type": "message.created",
+                "message": {
+                    "id": m_welcome.id,
+                    "role": "assistant",
+                    "content": WELCOME_MESSAGE_FIRST_DAY,
+                    "created_at": m_welcome.created_at.isoformat() if m_welcome.created_at else None,
+                    "is_human": False,
+                },
+            },
+        )
+        return {"status": "ok", "skipped_llm": True, "reason": "welcome_first_day"}
+
     hist = [
         {"role": m.role, "content": m.content}
         for m in db.query(Message).filter(Message.thread_id == t.id).order_by(Message.id.asc()).all()
@@ -2258,6 +2294,25 @@ def _user_mentions_wedding(content: str) -> bool:
         "convite especial", "convite de bodas", "convites casamento"
     ]
     return any(kw in lower for kw in keywords)
+
+
+def _is_first_interaction_of_day(db: Session, thread_id: int) -> bool:
+    """True se ainda não houve nenhuma resposta da assistente hoje nesta thread (dia do servidor)."""
+    try:
+        from datetime import date
+        today = date.today()
+        count = (
+            db.query(Message)
+            .filter(
+                Message.thread_id == thread_id,
+                Message.role == "assistant",
+                func.date(Message.created_at) == today,
+            )
+            .count()
+        )
+        return count == 0
+    except Exception:
+        return False
 
 
 @app.head("/resources/{filename:path}")
