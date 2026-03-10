@@ -1,4 +1,7 @@
 # app/routers/takeover.py
+import os
+from datetime import datetime, timezone, timedelta
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from app.db import get_db
@@ -12,6 +15,9 @@ from app.services.zapi_batcher import get_batcher
 
 router = APIRouter(prefix="/threads", tags=["takeover"])
 
+def _takeover_lock_minutes() -> int:
+    return int(os.getenv("HUMAN_TAKEOVER_LOCK_MINUTES", "45"))
+
 @router.post("/{thread_id}/takeover")
 def set_takeover(thread_id: int, body: TakeoverToggle,
                  user: User = Depends(get_current_user),
@@ -20,6 +26,11 @@ def set_takeover(thread_id: int, body: TakeoverToggle,
     if not t:
         raise HTTPException(404, "Thread not found")
     t.human_takeover = bool(body.active)
+    if body.active:
+        now_utc = datetime.now(timezone.utc)
+        t.human_takeover_until = now_utc + timedelta(minutes=_takeover_lock_minutes())
+    else:
+        t.human_takeover_until = None
     db.add(t); db.commit(); db.refresh(t)
     return {"ok": True, "human_takeover": t.human_takeover}
 
@@ -34,7 +45,10 @@ def human_reply(thread_id: int, body: HumanReplyBody,
     # 1) salva no histórico (marcado como mensagem humana)
     msg = Message(thread_id=t.id, role="assistant", content=body.content, is_human=True)
     db.add(msg)
+    now_utc = datetime.now(timezone.utc)
     t.human_takeover = True
+    t.last_human_message_at = now_utc
+    t.human_takeover_until = now_utc + timedelta(minutes=_takeover_lock_minutes())
     db.commit(); db.refresh(msg); db.refresh(t)
 
     # 2) envia para o cliente via WhatsApp

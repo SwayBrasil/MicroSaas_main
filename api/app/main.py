@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from pydantic import BaseModel
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from .db import get_db, engine, SessionLocal
 from .models import Base, User, Thread, Message, Contact, ContactTag, ContactNote, ContactReminder
@@ -52,6 +52,10 @@ from .realtime import hub
 # Rate-limit da mensagem "Recebi sua mídia" (máx. 1x a cada 10 min por número, chave normalizada)
 _processing_msg_sent_at: Dict[str, float] = {}
 _PROCESSING_MSG_TTL_SECONDS = 600
+
+# Human takeover + auto-resume (Z-API)
+HUMAN_TAKEOVER_LOCK_MINUTES = int(os.getenv("HUMAN_TAKEOVER_LOCK_MINUTES", "45"))
+HUMAN_AUTO_RESUME_USER_WAIT_MINUTES = int(os.getenv("HUMAN_AUTO_RESUME_USER_WAIT_MINUTES", "15"))
 
 # Mensagem de apresentação enviada na primeira interação do dia (cliente pediu texto fixo)
 WELCOME_MESSAGE_FIRST_DAY = (
@@ -370,6 +374,17 @@ def _fix_messages_external_id(db: Session) -> None:
             END IF;
         END $$;
     """))
+    db.commit()
+
+def _fix_threads_takeover_columns(db: Session) -> None:
+    """
+    Garante colunas de human takeover + auto-resume em threads.
+    human_takeover_until, last_human_message_at, last_user_message_at.
+    Idempotente: pode rodar várias vezes.
+    """
+    db.execute(text("ALTER TABLE threads ADD COLUMN IF NOT EXISTS human_takeover_until TIMESTAMP WITH TIME ZONE;"))
+    db.execute(text("ALTER TABLE threads ADD COLUMN IF NOT EXISTS last_human_message_at TIMESTAMP WITH TIME ZONE;"))
+    db.execute(text("ALTER TABLE threads ADD COLUMN IF NOT EXISTS last_user_message_at TIMESTAMP WITH TIME ZONE;"))
     db.commit()
 
 def _fix_contacts_table(db: Session) -> None:
@@ -718,6 +733,7 @@ def seed_user_and_migrate():
         _fix_messages_is_human(db)
         _fix_messages_media_columns(db)  # Garante colunas de mídia em messages
         _fix_messages_external_id(db)  # external_id para dedup Z-API
+        _fix_threads_takeover_columns(db)  # human_takeover_until, last_*_message_at
         _fix_contacts_table(db)  # Garante que contacts tenha todas as colunas
         _update_existing_contacts(db)  # Atualiza contatos existentes
         
@@ -1428,6 +1444,12 @@ async def _process_incoming_whatsapp_message(
         db.add(contact)
         db.commit()
 
+    # Atualiza last_user_message_at (mensagem inbound do usuário)
+    now_utc = datetime.now(timezone.utc)
+    t.last_user_message_at = now_utc
+    db.commit()
+    db.refresh(t)
+
     # Processa mídia se houver
     media_context = ""
     first_media = medias[0] if medias else None
@@ -1545,12 +1567,43 @@ async def _process_incoming_whatsapp_message(
         {"type": "message.created", "message": {"id": m_user.id, "role": "user", "content": full_content}},
     )
 
+    # Human takeover: revalidar do DB e verificar auto-resume (expiração ou usuário esperando)
+    now_utc = datetime.now(timezone.utc)
+    db.refresh(t)
     if getattr(t, "human_takeover", False):
-        logger.info(
-            "[WEBHOOK-%s] Thread %s in human takeover (antes da LLM) — skipping LLM e envio",
-            provider_name, t.id,
-        )
-        return {"status": "ok", "skipped_llm": True}
+        until = getattr(t, "human_takeover_until", None)
+        if until is not None and now_utc >= until:
+            t.human_takeover = False
+            t.human_takeover_until = None
+            db.commit()
+            db.refresh(t)
+            logger.info(
+                "[WEBHOOK-%s] Auto-resume por expiração do lock — thread=%s phone=%s",
+                provider_name, t.id, from_e164,
+            )
+        else:
+            last_human = getattr(t, "last_human_message_at", None)
+            last_user = getattr(t, "last_user_message_at", None)
+            if (
+                last_human is not None
+                and last_user is not None
+                and last_user > last_human
+                and (now_utc - last_human).total_seconds() / 60.0 >= HUMAN_AUTO_RESUME_USER_WAIT_MINUTES
+            ):
+                t.human_takeover = False
+                t.human_takeover_until = None
+                db.commit()
+                db.refresh(t)
+                logger.info(
+                    "[WEBHOOK-%s] Auto-resume por usuário esperando — thread=%s phone=%s",
+                    provider_name, t.id, from_e164,
+                )
+            else:
+                logger.info(
+                    "[WEBHOOK-%s] Takeover ativo — bloqueando resposta — thread=%s phone=%s",
+                    provider_name, t.id, from_e164,
+                )
+                return {"status": "ok", "skipped_llm": True}
 
     # Números em NO_AUTOMATION: sem IA, sem catálogo, só humano
     if is_no_automation_number(from_e164):
@@ -2766,10 +2819,17 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
                 db.add(t)
                 db.commit()
                 db.refresh(t)
-            # human_takeover = true
+            # human_takeover = true + timestamps para auto-resume
+            now_utc = datetime.now(timezone.utc)
             t.human_takeover = True
+            t.last_human_message_at = now_utc
+            t.human_takeover_until = now_utc + timedelta(minutes=HUMAN_TAKEOVER_LOCK_MINUTES)
             db.commit()
             db.refresh(t)
+            logger.info(
+                "[WEBHOOK-ZAPI] Takeover acionado por humano — thread=%s phone=%s human_takeover_until=%s",
+                t.id, client_e164, t.human_takeover_until,
+            )
             # Cancelar batcher
             batcher = get_batcher()
             if batcher:

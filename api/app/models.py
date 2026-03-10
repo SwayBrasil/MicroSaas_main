@@ -33,6 +33,11 @@ class Thread(Base):
     human_takeover = Column(Boolean, default=False, nullable=False)
     external_user_phone = Column(String(64), nullable=True)
 
+    # Human takeover + auto-resume (Z-API)
+    human_takeover_until = Column(DateTime, nullable=True)
+    last_human_message_at = Column(DateTime, nullable=True)
+    last_user_message_at = Column(DateTime, nullable=True)
+
     origin = Column(String(64), nullable=True)
     lead_level = Column(String(32), nullable=True)
     lead_score = Column(Integer, nullable=True)
