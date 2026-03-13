@@ -1,11 +1,16 @@
 # app/routers/tasks.py
 from __future__ import annotations
 
+from datetime import datetime
+from typing import Literal, Optional, List, Union
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from typing import Literal, Optional, List, Dict, Union
-from app.auth import get_current_user
-from app.models import User
+from sqlalchemy.orm import Session
+
+from app.auth import get_current_user, require_feature
+from app.db import get_db
+from app.models import User, Task
 
 TaskStatus = Literal["open", "done"]
 
@@ -27,65 +32,134 @@ class TaskOut(BaseModel):
     due_date: Optional[str] = None
     status: TaskStatus
     notes: Optional[str] = None
+    created_at: Optional[str] = None
+
+    class Config:
+        from_attributes = True
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
-# ===== Armazenamento em memória (por usuário) =====
-_STORE: Dict[int, Dict[int, TaskOut]] = {}  # user_id -> {task_id: TaskOut}
-_COUNTER: Dict[int, int] = {}               # user_id -> last_id
 
-def _next_id(uid: int) -> int:
-    _COUNTER[uid] = _COUNTER.get(uid, 0) + 1
-    return _COUNTER[uid]
+def _parse_due_date(value: Optional[str]) -> Optional[datetime]:
+    """Converte string ISO (yyyy-mm-dd) para datetime ou None."""
+    if not value or not value.strip():
+        return None
+    try:
+        return datetime.strptime(value.strip()[:10], "%Y-%m-%d")
+    except (ValueError, TypeError):
+        return None
 
-def _ensure_user_store(uid: int) -> Dict[int, TaskOut]:
-    if uid not in _STORE:
-        _STORE[uid] = {}
-        _COUNTER[uid] = 0
-    return _STORE[uid]
+
+def _task_to_out(t: Task) -> TaskOut:
+    """Serializa Task para TaskOut (compatível com frontend)."""
+    due = None
+    if t.due_date:
+        due = t.due_date.strftime("%Y-%m-%d") if hasattr(t.due_date, "strftime") else str(t.due_date)[:10]
+    created = None
+    if getattr(t, "created_at", None):
+        created = t.created_at.isoformat() if hasattr(t.created_at, "isoformat") else str(t.created_at)
+    return TaskOut(
+        id=t.id,
+        title=t.title or "",
+        due_date=due,
+        status=(t.status or "open") if t.status in ("open", "done") else "open",
+        notes=t.notes,
+        created_at=created,
+    )
+
+
+def _get_task_for_user(db: Session, task_id: int, user: User) -> Optional[Task]:
+    """Retorna a task se existir e pertencer ao usuário (e ao tenant quando aplicável)."""
+    task = db.get(Task, task_id)
+    if not task or task.user_id != user.id:
+        return None
+    tenant_id = getattr(user, "tenant_id", None)
+    if tenant_id is not None and task.tenant_id is not None and task.tenant_id != tenant_id:
+        return None
+    return task
+
 
 # ===== Endpoints =====
 @router.get("", response_model=List[TaskOut])
-def list_tasks(user: User = Depends(get_current_user)):
-    store = _ensure_user_store(user.id)
-    # retorna mais recentes primeiro
-    return sorted(store.values(), key=lambda t: int(t.id), reverse=True)
+def list_tasks(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("tasks")),
+):
+    """Lista tasks do usuário (multi-tenant: apenas do tenant do user quando aplicável)."""
+    q = db.query(Task).filter(Task.user_id == user.id)
+    tenant_id = getattr(user, "tenant_id", None)
+    if tenant_id is not None:
+        q = q.filter((Task.tenant_id.is_(None)) | (Task.tenant_id == tenant_id))
+    rows = q.order_by(Task.id.desc()).all()
+    return [_task_to_out(t) for t in rows]
+
 
 @router.post("", response_model=TaskOut)
-def create_task(payload: TaskCreate, user: User = Depends(get_current_user)):
-    store = _ensure_user_store(user.id)
-    tid = _next_id(user.id)
-    task = TaskOut(
-        id=tid,
+def create_task(
+    payload: TaskCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("tasks")),
+):
+    """Cria task para o usuário; tenant_id definido pelo user."""
+    tenant_id = getattr(user, "tenant_id", None)
+    task = Task(
+        user_id=user.id,
+        tenant_id=tenant_id,
         title=payload.title.strip(),
-        due_date=payload.due_date or None,
-        status="open",
+        due_date=_parse_due_date(payload.due_date),
         notes=(payload.notes or None),
+        status="open",
     )
-    store[tid] = task
-    return task
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    from app.logger import log_info
+    log_info("Task created", tenant_id=tenant_id, user_id=user.id)
+    return _task_to_out(task)
+
 
 @router.patch("/{task_id}", response_model=TaskOut)
-def update_task(task_id: int, payload: TaskUpdate, user: User = Depends(get_current_user)):
-    store = _ensure_user_store(user.id)
-    if task_id not in store:
+def update_task(
+    task_id: int,
+    payload: TaskUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("tasks")),
+):
+    """Atualiza task; apenas do próprio usuário."""
+    task = _get_task_for_user(db, task_id, user)
+    if not task:
         raise HTTPException(404, "Task not found")
 
-    cur = store[task_id]
-    updated = TaskOut(
-        id=cur.id,
-        title=payload.title.strip() if isinstance(payload.title, str) and payload.title.strip() else cur.title,
-        due_date=payload.due_date if payload.due_date is not None else cur.due_date,
-        status=payload.status or cur.status,
-        notes=payload.notes if payload.notes is not None else cur.notes,
-    )
-    store[task_id] = updated
-    return updated
+    data = payload.model_dump(exclude_unset=True)
+    if "title" in data:
+        task.title = (payload.title or "").strip() or task.title
+    if "due_date" in data:
+        task.due_date = _parse_due_date(payload.due_date) if payload.due_date else None
+    if "status" in data and payload.status in ("open", "done"):
+        task.status = payload.status
+    if "notes" in data:
+        task.notes = payload.notes
+
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return _task_to_out(task)
+
 
 @router.delete("/{task_id}", status_code=204)
-def delete_task(task_id: int, user: User = Depends(get_current_user)):
-    store = _ensure_user_store(user.id)
-    if task_id not in store:
+def delete_task(
+    task_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("tasks")),
+):
+    """Remove task; apenas do próprio usuário."""
+    task = _get_task_for_user(db, task_id, user)
+    if not task:
         raise HTTPException(404, "Task not found")
-    del store[task_id]
+    db.delete(task)
+    db.commit()
     return None

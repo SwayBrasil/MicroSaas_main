@@ -1,7 +1,7 @@
 // frontend/src/pages/Contacts.tsx
 import React, { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { listThreads, updateThread, getMessages, type Thread } from "../api";
+import { listThreads, updateThread, getMessages, type Thread } from "../lib/api";
 import { getOverrideLevel, type LeadLevel } from "../hooks/useLeadScore";
 import { computeLeadScoreFromMessages, levelFromScore } from "../utils/leadScore";
 import type { UIMessage } from "../types/lead";
@@ -244,13 +244,17 @@ export default function Contacts() {
   }
 
   return (
-    <div style={{ 
-      height: "calc(100vh - 56px)", 
-      maxHeight: "calc(100vh - 56px)",
-      display: "grid", 
+    <div className="internal-page" style={{
+      display: "grid",
       gridTemplateRows: "auto 1fr",
-      overflow: "hidden",
+      minHeight: 0,
     }}>
+      <div>
+      <div className="internal-page-header" style={{ marginBottom: 12 }}>
+        <Link to="/profile">← Minha conta</Link>
+      </div>
+      <h1 className="internal-page-title" style={{ marginBottom: 8 }}>Contatos</h1>
+      <p className="internal-page-subtitle" style={{ marginBottom: 16 }}>Lista de conversas e leads do workspace.</p>
       {/* Filtros */}
       <div
         style={{
@@ -313,6 +317,7 @@ export default function Contacts() {
           {sorted.length} contato(s)
         </div>
       </div>
+      </div>
 
       {/* Tabela (desktop) ou Cards (mobile) */}
       {!isMobile ? (
@@ -365,7 +370,7 @@ export default function Contacts() {
             {!loading && sorted.length === 0 && (
               <tr>
                 <td colSpan={8} style={{ padding: 12, color: "var(--muted)" }} className="small">
-                  Nenhum contato encontrado.
+                  Sem contatos neste tenant.
                 </td>
               </tr>
             )}
@@ -445,7 +450,7 @@ export default function Contacts() {
           )}
           {!loading && sorted.length === 0 && (
             <div className="card" style={{ padding: 16, textAlign: "center", color: "var(--muted)" }}>
-              <div className="small">Nenhum contato encontrado.</div>
+              <div className="small">Sem contatos neste tenant.</div>
             </div>
           )}
           {sorted.map(t => {

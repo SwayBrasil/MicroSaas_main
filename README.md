@@ -1,296 +1,114 @@
 # SWAY · Plataforma de Atendimento Inteligente
 
-Plataforma completa de atendimento com **IAs Verticais** especializadas por setor. Sistema full-stack com **FastAPI**, **React (Vite)**, integração **WhatsApp (Z-API, Twilio, Meta)** e agente comercial/consultivo automatizado.
+**SWAY** é uma plataforma SaaS multi-tenant de atendimento inteligente que combina agentes de IA, automação de conversas e gestão operacional em um único sistema. Cada **workspace** (tenant) possui seu próprio branding, **agents**, usuários e convites, com roles **platform_admin**, **tenant_admin** e **member**.
 
 ---
 
-## ✨ Principais recursos
+## Principais recursos
 
-* **Agente SWAY Universal** — IA comercial que atende prospects, diagnostica negócios e demonstra a solução
-* **IAs Verticais** — Especializadas por setor (clínicas, advocacia, vendas, suporte, etc.)
-* **Inbox Omnichannel** — WhatsApp, Webchat, Email em um único lugar
-* **Handover Inteligente** — Transferência automática IA → humano quando necessário
-* **CRM Leve** — Gestão de contatos, leads, tarefas e kanban
-* **Analytics** — Dashboard com métricas de atendimento e conversão
-* **Autenticação JWT** — Login seguro com seed: **dev@local.com / 123**
-* **Histórico Persistido** — Todas as conversas salvas no Postgres
-* **WebSockets** — Atualizações em tempo real no frontend
-* **Docker Compose** — Setup completo com um comando
+- **Multi-tenant** — Isolamento completo por tenant; criação de workspaces via painel admin.
+- **Agents** — Agentes de atendimento por workspace (WhatsApp Z-API, Twilio, Meta); ativação/desativação e configuração por tenant.
+- **Integração WhatsApp** — Inbox omnichannel; webhooks e envio via provedores configuráveis.
+- **Convites e gestão de usuários** — Convite por e-mail, aceite com definição de senha; papéis member e tenant_admin.
+- **Tasks persistidas** — Tarefas por usuário e tenant; CRUD completo e persistência em banco.
+- **CRM leve** — Contatos, tags, notas e lembretes associados a conversas.
+- **Dashboard e analytics** — Métricas do workspace, primeiros passos, atividade recente e analytics por período.
+- **Handover IA → humano** — Takeover manual e respostas humanas no chat.
+- **Branding por workspace** — Nome, logo e cores por tenant; refletidos no header e na experiência do usuário.
+- **Logs estruturados** — Formato padronizado (timestamp, level, tenant_id, user_id, message) para login, criação de tenant/agent/convite, tasks e erros.
+- **Health e readiness** — Endpoints para liveness e verificação operacional (database, platform_admin, plans).
+- **Segurança básica** — JWT, rate limiting em rotas sensíveis, headers de segurança e backup de banco.
 
 ---
 
-## 🧱 Arquitetura
+## Arquitetura
 
 ```
-api/         # FastAPI + SQLAlchemy + OpenAI + WhatsApp Providers
-  ├── app/
-  │   ├── agent_instructions.txt  # Prompt do agente comercial
-  │   ├── routers/                # CRM, Profile, Tasks, Takeover
-  │   ├── providers/              # Z-API, Twilio, Meta (WhatsApp)
-  │   └── services/               # LLM, Media Processor
-frontend/    # React + Vite + TypeScript
-  ├── pages/                      # Chat, Dashboard, Contacts, Kanban, Tasks
-  └── components/                 # Layout, MessageBubble, etc.
-infra/       # docker-compose.yml + .env
+api/           # Backend FastAPI
+  app/
+    routers/   # Auth, threads, CRM, tasks, admin (tenants, plans, audit), billing, dashboard, settings, analytics, invite
+    services/  # LLM, media
+    providers/ # Z-API, Twilio, Meta (WhatsApp)
+    models/    # Tenant, User, Agent, Thread, Message, Task, Contact, Plan, Billing, etc.
+frontend/      # React + Vite + TypeScript
+  src/
+    pages/     # Login, Chat, Dashboard, Contacts, Tasks, Settings, Admin (tenants, plans, audit), etc.
+    components/# AppHeader, guards (Feature, PlatformAdmin, TenantDetail)
+infra/         # Docker Compose, configs
+scripts/       # backup_db.sh
+docs/          # Documentação (rodar local, operar, arquitetura, roadmap)
 ```
 
----
-
-## ✅ Requisitos
-
-* Docker Desktop
-* Ngrok (ou similar) para expor a API durante desenvolvimento
-* Provedor WhatsApp: **Z-API** (padrão), Twilio ou Meta
-* Chave OpenAI
+Detalhes: **[docs/ARQUITETURA_SWAY.md](docs/ARQUITETURA_SWAY.md)**.
 
 ---
 
-## ⚙️ Configuração
+## Rodando localmente
 
-1. Copie o `.env` de exemplo:
+Instalação, variáveis de ambiente, backend (uvicorn), frontend (Vite) e usuários de teste estão descritos em:
 
-```bash
-cd infra
-cp .env.example .env
-```
-
-2. Edite `infra/.env` (principais variáveis):
-
-```env
-APP_NAME=SWAY
-OPENAI_API_KEY=sk-...
-OPENAI_MODEL=gpt-4o-mini
-AGENT_INSTRUCTIONS_FILE=/app/app/agent_instructions.txt
-JWT_SECRET=um_segredo_longo_aqui
-
-# WhatsApp Provider (zapi, twilio ou meta)
-WHATSAPP_PROVIDER=zapi
-
-# Z-API (Provider Padrão)
-ZAPI_INSTANCE_ID=seu_instance_id
-ZAPI_TOKEN=seu_token
-ZAPI_CLIENT_TOKEN=seu_client_token
-
-# Twilio (Opcional, se usar)
-# TWILIO_ACCOUNT_SID=AC...
-# TWILIO_AUTH_TOKEN=...
-# TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
-
-PUBLIC_BASE_URL=https://<seu-ngrok>.ngrok-free.app
-VITE_API_BASE_URL=http://localhost:8000
-
-# Opcional: roteia todas as conversas WhatsApp para um usuário fixo
-INBOX_OWNER_EMAIL=dev@local.com
-```
-
-> **Prompt do Agente:** O prompt comercial/consultivo está em `api/app/agent_instructions.txt`. Você pode editá-lo diretamente ou usar a variável `AGENT_INSTRUCTIONS` no `.env` (com `\n` para quebras de linha).
+**[docs/RODAR_SWAY_LOCAL.md](docs/RODAR_SWAY_LOCAL.md)**
 
 ---
 
-## ▶️ Subindo o projeto
+## Deploy em produção
 
-**1. Exponha a API publicamente (para webhooks do WhatsApp):**
+Checklist de onboarding de cliente, deploy do backend e do frontend, logs, backup, health/readiness e segurança:
 
-```bash
-ngrok http 8000
-```
-
-**2. Em outro terminal, na raiz do projeto:**
-
-```bash
-docker compose -f infra/docker-compose.yml up --build
-```
-
-**Acessos:**
-* Frontend: [http://localhost:3000](http://localhost:3000)
-* API (docs): [http://localhost:8000/docs](http://localhost:8000/docs)
-* Health: [http://localhost:8000/health](http://localhost:8000/health)
-
-**Login padrão:** `dev@local.com` / `123`
+**[docs/OPERAR_SWAY.md](docs/OPERAR_SWAY.md)**
 
 ---
 
-## 💬 WhatsApp
+## URLs do sistema
 
-### Z-API (Provider Padrão)
-
-1. Configure as variáveis no `.env`:
-   ```env
-   WHATSAPP_PROVIDER=zapi
-   ZAPI_INSTANCE_ID=seu_instance_id
-   ZAPI_TOKEN=seu_token
-   ZAPI_CLIENT_TOKEN=seu_client_token
-   ```
-
-2. No **Painel Z-API**, configure o webhook:
-   ```
-   POST https://<seu-ngrok>/webhooks/zapi
-   ```
-
-3. Envie mensagens do WhatsApp — elas aparecerão no inbox web.
-
-**Documentação:** Veja `docs/MIGRACAO_ZAPI_COMPLETA.md` para detalhes completos.
-
-### Twilio (Alternativo)
-
-1. Configure `WHATSAPP_PROVIDER=twilio` no `.env`
-
-2. No **Twilio Console → Messaging → Try it out → WhatsApp → Sandbox settings**:
-   * **When a message comes in**: `POST https://<seu-ngrok>/webhooks/twilio`
-
-3. Do seu WhatsApp, envie `join <seu-código>` para o número do Sandbox.
-
-### Meta/Facebook (Alternativo)
-
-Configure `WHATSAPP_PROVIDER=meta` e as credenciais Meta no `.env`.
+| Ambiente | URL |
+|----------|-----|
+| **Frontend (dev)** | http://localhost:5173 |
+| **Backend** | http://localhost:8000 |
+| **Docs (OpenAPI)** | http://localhost:8000/docs |
+| **Health** | http://localhost:8000/health |
+| **Readiness** | http://localhost:8000/readiness |
 
 ---
 
-## 🤖 Agente SWAY Universal
+## Usuários de desenvolvimento
 
-O agente comercial está configurado em `api/app/agent_instructions.txt` e funciona como:
+| Papel | E-mail | Senha |
+|-------|--------|--------|
+| **Platform admin** | `admin@local.dev` | `Admin` |
+| **Member** | Criado via **convite** (e-mail + senha definida no aceite). Em dev existe seed `member@local.dev` / `Member`. |
 
-* **Consultor especializado** — Entende o negócio do cliente
-* **Pré-vendas** — Explica a solução SWAY e seus benefícios
-* **SDR automatizado** — Qualifica leads e identifica oportunidades
-* **Demonstração** — Mostra como a IA funcionaria no setor do cliente
-* **Handover inteligente** — Transfere para humano quando necessário
-
-**Características:**
-- Tom humano e simpático, estilo WhatsApp
-- Foco em diagnóstico → solução → próximo passo
-- Não negocia preços (transfere para humano)
-- Adapta-se a qualquer setor mencionado pelo cliente
+Credenciais antigas (ex.: `dev@local.com` / `123`) não são mais utilizadas.
 
 ---
 
-## 🔌 Endpoints principais
+## Segurança
 
-### Autenticação
-* `POST /auth/login` → `{ email, password }` → `{ token }`
-* `GET /me` → Perfil do usuário autenticado
-
-### Threads e Mensagens
-* `GET /threads` → Lista todas as conversas
-* `POST /threads` → Cria nova thread
-* `DELETE /threads/{id}` → Remove thread
-* `GET /threads/{id}/messages` → Histórico de mensagens
-* `POST /threads/{id}/messages` → Envia mensagem (dispara IA)
-
-### CRM
-* `GET /contacts` → Lista de contatos
-* `GET /contacts/{id}` → Detalhes do contato
-* `POST /contacts/{id}/tags` → Adiciona tags
-* `POST /contacts/{id}/notes` → Adiciona notas
-* `POST /contacts/{id}/reminders` → Cria lembretes
-
-### Tasks e Kanban
-* `GET /tasks` → Lista tarefas
-* `POST /tasks` → Cria tarefa
-* `PATCH /tasks/{id}` → Atualiza tarefa
-
-### Takeover (Handover Humano)
-* `POST /takeover/{thread_id}/takeover` → Ativa/desativa modo humano
-* `POST /takeover/{thread_id}/human-reply` → Resposta manual
-
-### Webhooks
-* `POST /webhooks/zapi` → Recebe mensagens do WhatsApp (Z-API - padrão)
-* `POST /webhooks/twilio` → Recebe mensagens do WhatsApp (Twilio)
-* `GET/POST /webhooks/meta` → Webhook Meta/Facebook (alternativo)
-
-### Analytics
-* `GET /stats` → Estatísticas gerais
-* `GET /stats/usage` → Uso de tokens/mensagens
-* `GET /activities` → Atividades recentes
-
-### Health
-* `GET /health` → Status da API
+- **Autenticação:** JWT; token em `Authorization: Bearer`; logout invalida sessão.
+- **Rate limiting:** 5 requisições por minuto por IP em login, aceite de convite e criação de tenant/invites.
+- **Headers:** `X-Frame-Options`, `X-Content-Type-Options`, `X-XSS-Protection`, `Referrer-Policy` aplicados pelo backend.
+- **Logs:** Eventos estruturados (login, tenant, agent, convite, task, erros 500); sem dados sensíveis em mensagens.
+- **Backup:** Script `scripts/backup_db.sh` para PostgreSQL; documentado em [docs/OPERAR_SWAY.md](docs/OPERAR_SWAY.md).
+- **Produção:** `APP_ENV=production` desativa rotas `/debug/*` e habilita bootstrap opcional do primeiro platform_admin.
 
 ---
 
-## 🧰 Comandos úteis
+## Roadmap
 
-```bash
-# Rebuild apenas da API (forçar reinstalação de deps)
-docker compose -f infra/docker-compose.yml build --no-cache api
-docker compose -f infra/docker-compose.yml up
+Funcionalidades futuras (não implementadas) estão em:
 
-# Logs em tempo real
-docker compose -f infra/docker-compose.yml logs -f api
-docker compose -f infra/docker-compose.yml logs -f frontend
+**[docs/ROADMAP.md](docs/ROADMAP.md)**
 
-# Parar tudo
-docker compose -f infra/docker-compose.yml down
-
-# Limpar volumes (cuidado: apaga dados)
-docker compose -f infra/docker-compose.yml down -v
-```
+Exemplos: novos canais (Instagram, Telegram), API pública, métricas avançadas, templates de mensagens, integrações externas. Itens já entregues (multi-tenant, agents, convites, tasks, dashboard, readiness, etc.) não constam do roadmap.
 
 ---
 
-## 🛡️ Segurança
+## Licença
 
-* **Nunca** comite `.env` (já ignorado em `.gitignore`)
-* Rotacione chaves se já foram expostas
-* Em produção:
-  - Configure HTTPS real
-  - Valide assinaturas do Twilio (`X-Twilio-Signature`)
-  - Restrinja CORS adequadamente
-  - Use variáveis de ambiente seguras
+Defina a licença desejada (ex.: MIT) em `LICENSE`.
 
 ---
 
-## 📋 Funcionalidades por Módulo
-
-### Chat
-- Conversas em tempo real via WebSocket
-- Histórico completo de mensagens
-- Modo takeover (humano assume)
-- Suporte a mídia (imagens, documentos)
-
-### Dashboard
-- Métricas de atendimento
-- Gráficos de volume de mensagens
-- Estatísticas de uso da IA
-- Atividades recentes
-
-### CRM
-- Gestão de contatos/leads
-- Sistema de tags
-- Notas e lembretes
-- Lead scoring automático
-
-### Kanban
-- Organização de tarefas
-- Drag & drop
-- Filtros por status/prioridade
-
-### Tasks
-- Criação e gestão de tarefas
-- Vinculação com contatos
-- Lembretes e prazos
-
----
-
-## 🚀 Próximos passos / Roadmap
-
-* [ ] Integração com mais canais (Instagram, Telegram)
-* [ ] Templates de mensagens transacionais
-* [ ] Export de dados para planilhas/CRM externo
-* [ ] Métricas avançadas e relatórios
-* [ ] API pública para integrações
-* [ ] Multi-tenant (múltiplas empresas)
-* [ ] A/B testing de prompts
-* [ ] Fine-tuning de modelos por setor
-
----
-
-## 📄 Licença
-
-Defina a licença desejada (por exemplo, MIT) em `LICENSE`.
-
----
-
-## 🙋 Suporte
+## Suporte
 
 Para dúvidas ou problemas, abra uma issue no repositório.

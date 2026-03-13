@@ -6,6 +6,7 @@ import jwt
 import asyncio
 import logging
 import time
+import uuid
 from typing import Dict, Set, Optional, List
 
 from fastapi import (
@@ -22,6 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.exception_handlers import http_exception_handler
 from starlette.status import HTTP_401_UNAUTHORIZED
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from sqlalchemy import func, case, select, text
 from sqlalchemy.orm import Session
@@ -31,7 +33,27 @@ from pydantic import BaseModel
 from datetime import datetime, timezone, timedelta
 
 from .db import get_db, engine, SessionLocal
-from .models import Base, User, Thread, Message, Contact, ContactTag, ContactNote, ContactReminder
+from .models import (
+    Base,
+    User,
+    Thread,
+    Message,
+    Contact,
+    ContactTag,
+    ContactNote,
+    ContactReminder,
+    Tenant,
+    Agent,
+    TenantFeature,
+    TenantUserInvite,
+    Plan,
+    PlanFeature,
+    PlanLimit,
+    TenantPlan,
+    TenantLimitOverride,
+    TenantBilling,
+    TenantSettings,
+)
 from .schemas import (
     LoginRequest,
     LoginResponse,
@@ -39,8 +61,11 @@ from .schemas import (
     MessageRead,
     ThreadCreate,
     ThreadUpdate,
+    TenantOut,
+    BrandingOut,
 )
-from .auth import create_token, verify_password, hash_password, get_current_user
+from .auth import create_token, verify_password, hash_password, get_current_user, require_feature, check_feature, get_user_role, invalidate_user_sessions, count_platform_admins
+from app.routers.billing import require_active_subscription
 
 from .services.llm_service import run_llm
 from .providers import twilio as twilio_provider
@@ -48,6 +73,34 @@ from .providers import meta as meta_provider
 from .providers import send_text as whatsapp_send_text, send_media as whatsapp_send_media
 from .providers.zapi import is_zapi_group_message
 from .realtime import hub
+
+
+async def _send_text_via_provider(provider_name: str, to_e164: str, body: str) -> None:
+    """Envia texto pelo provider correto (META usa meta_provider; Twilio/Z-API usam o ativo)."""
+    to_clean = (to_e164 or "").strip()
+    if to_clean and not to_clean.startswith("+"):
+        to_clean = "+" + to_clean.lstrip("+")
+    if not to_clean:
+        return
+    if provider_name == "META":
+        to_digits = to_clean.lstrip("+")
+        await meta_provider.send_text(to_digits, body)
+    else:
+        await asyncio.to_thread(whatsapp_send_text, to_clean, body, "BOT")
+
+
+async def _send_media_via_provider(provider_name: str, to_e164: str, media_url: str, media_type: str, filename: Optional[str] = None) -> None:
+    """Envia mídia pelo provider correto. META: envia via meta_provider se disponível, senão link em texto."""
+    to_clean = (to_e164 or "").strip()
+    if to_clean and not to_clean.startswith("+"):
+        to_clean = "+" + to_clean.lstrip("+")
+    if not to_clean:
+        return
+    if provider_name == "META":
+        to_digits = to_clean.lstrip("+")
+        await meta_provider.send_media(to_digits, media_url, media_type or "document", filename)
+    else:
+        await asyncio.to_thread(whatsapp_send_media, to_clean, media_url, media_type, "BOT")
 
 # Rate-limit da mensagem "Recebi sua mídia" (máx. 1x a cada 10 min por número, chave normalizada)
 _processing_msg_sent_at: Dict[str, float] = {}
@@ -64,6 +117,77 @@ WELCOME_MESSAGE_FIRST_DAY = (
     "cartonadas, caderneta de vacina, fichários ou velas artesanais? Ou é para falar de "
     "algum pedido já feito?"
 )
+
+# Catálogo global (fallback quando agent.settings não define catalog_config)
+DEFAULT_CATALOG_FILES: Dict[str, Dict[str, Optional[str]]] = {
+    "agendas_femininas": {
+        "pdf": "Catalogo agendas femininas.pdf",
+        "image": "modelos-de-pagina.jpeg",
+    },
+    "velas_aromatizadores": {
+        "pdf": "Catálogo velas e aromatizadores.pdf",
+        "image": None,
+    },
+}
+
+
+def get_catalog_config_for_agent(agent) -> Dict[str, Dict[str, Optional[str]]]:
+    """Retorna catalog_config do agent.settings se válido, senão DEFAULT_CATALOG_FILES."""
+    s = getattr(agent, "settings", None)
+    if not isinstance(s, dict):
+        return DEFAULT_CATALOG_FILES
+    cfg = s.get("catalog_config")
+    if not isinstance(cfg, dict):
+        return DEFAULT_CATALOG_FILES
+    return cfg
+
+
+def resolve_catalog_files(agent, slug: str) -> Optional[Dict[str, Optional[str]]]:
+    """Retorna o mapeamento {pdf, image} para o slug do catálogo do agente, ou None."""
+    config = get_catalog_config_for_agent(agent)
+    return config.get(slug) if isinstance(config.get(slug), dict) else None
+
+
+def build_agent_context(agent, db: Session) -> dict:
+    """
+    Monta o contexto operacional do agente: tenant, owner, prompt, welcome, blocklist, no_automation.
+    Usado no fluxo central para evitar espalhamento de lógica.
+    """
+    tenant = getattr(agent, "tenant", None) or db.get(Tenant, getattr(agent, "tenant_id", None))
+    owner = getattr(agent, "owner", None)
+    if not owner:
+        owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
+        owner = db.query(User).filter(User.email == owner_email).first()
+        if not owner:
+            owner = User(email=owner_email, password_hash=hash_password("Admin"))
+            db.add(owner)
+            db.commit()
+            db.refresh(owner)
+    blocklist_override = None
+    no_automation_override = None
+    s = getattr(agent, "settings", None)
+    if isinstance(s, dict):
+        if s.get("blocklist_e164"):
+            raw = s["blocklist_e164"]
+            if isinstance(raw, str):
+                raw = [x.strip() for x in raw.split(",") if x.strip()]
+            blocklist_override = {_normalize_phone(n) for n in (raw or []) if _normalize_phone(n)}
+        if s.get("no_automation_e164"):
+            raw = s["no_automation_e164"]
+            if isinstance(raw, str):
+                raw = [x.strip() for x in raw.split(",") if x.strip()]
+            no_automation_override = {_normalize_phone(n) for n in (raw or []) if _normalize_phone(n)}
+    prompt_text = (getattr(agent, "prompt_text", None) or "").strip() or None
+    welcome_message = (getattr(agent, "welcome_message", None) or "").strip() or WELCOME_MESSAGE_FIRST_DAY
+    return {
+        "tenant": tenant,
+        "agent": agent,
+        "owner": owner,
+        "prompt_text": prompt_text,
+        "welcome_message": welcome_message,
+        "blocklist_override": blocklist_override,
+        "no_automation_override": no_automation_override,
+    }
 
 # -----------------------------
 # Logging: configurar explicitamente para que logger.info() da aplicação
@@ -87,7 +211,7 @@ logging.basicConfig(
 Base.metadata.create_all(bind=engine)
 app = FastAPI(title=os.getenv("APP_NAME", "MVP Chat"))
 
-_raw = os.getenv("CORS_ALLOW_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+_raw = os.getenv("CORS_ALLOW_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173")
 ALLOWED_ORIGINS = [o.strip() for o in _raw.split(",") if o.strip()]
 
 app.add_middleware(
@@ -98,14 +222,110 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+# Rate limit: 5 req/min por IP em rotas sensíveis (login, convite, criar tenant)
+_RATE_LIMIT_WINDOW = 60  # seconds
+_RATE_LIMIT_MAX = 5
+_rate_limit_store: Dict[str, List[float]] = {}
+
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        path = request.scope.get("path", "")
+        method = request.scope.get("method", "GET")
+        if method != "POST":
+            return await call_next(request)
+        key = None
+        if path == "/auth/login":
+            key = "login"
+        elif "/auth/invite/" in path and path.rstrip("/").endswith("/accept"):
+            key = "invite_accept"
+        elif path == "/admin/tenants" or (path.startswith("/admin/tenants/") and path.rstrip("/").endswith("invites")):
+            key = "admin_tenants"
+        if not key:
+            return await call_next(request)
+        client = request.client
+        ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() if request.headers.get("x-forwarded-for") else (client.host if client else "unknown")
+        now = time.time()
+        store_key = f"{ip}:{key}"
+        if store_key not in _rate_limit_store:
+            _rate_limit_store[store_key] = []
+        times = _rate_limit_store[store_key]
+        times[:] = [t for t in times if now - t < _RATE_LIMIT_WINDOW]
+        if len(times) >= _RATE_LIMIT_MAX:
+            return JSONResponse(status_code=429, content={"detail": "Too many requests. Try again later."})
+        times.append(now)
+        return await call_next(request)
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-XSS-Protection"] = "1; mode=block"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+
+def _set_request_user_from_token(request: Request) -> None:
+    """Preenche request.state.user_id e tenant_id a partir do JWT (para log de request)."""
+    auth = request.headers.get("Authorization") or ""
+    if not auth.startswith("Bearer "):
+        return
+    try:
+        from app.auth import decode_token
+        data = decode_token(auth[7:].strip())
+        request.state.user_id = data.get("sub")
+        request.state.tenant_id = data.get("tenant_id")
+    except Exception:
+        pass
+
+
+class RequestIdMiddleware(BaseHTTPMiddleware):
+    """Injeta X-Request-ID e registra log estruturado com request_id, route, status_code, duration, tenant_id, user_id."""
+    async def dispatch(self, request: Request, call_next):
+        _metrics["requests_total"] += 1
+        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        request.state.request_id = request_id
+        _set_request_user_from_token(request)
+        start = time.perf_counter()
+        response = await call_next(request)
+        duration_ms = (time.perf_counter() - start) * 1000
+        route = request.scope.get("path", "")
+        status_code = getattr(response, "status_code", 0)
+        tenant_id = getattr(request.state, "tenant_id", None)
+        user_id = getattr(request.state, "user_id", None)
+        if "X-Request-ID" not in response.headers:
+            response.headers["X-Request-ID"] = request_id
+        from app.logger import log_request
+        log_request(request_id=request_id, route=route, status_code=status_code, duration_ms=duration_ms, tenant_id=tenant_id, user_id=user_id)
+        return response
+
+
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RequestIdMiddleware)
+
+# Métricas básicas para GET /metrics (observabilidade)
+_metrics = {"requests_total": 0, "errors_total": 0}
+
 logging.getLogger("uvicorn.error").info(f"[BOOT] CORS allow_origins = {ALLOWED_ORIGINS}")
 
+# Debug routes só disponíveis quando APP_ENV != production
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+
+def require_debug_env():
+    """Dependency: em produção retorna 404 para todas as rotas de debug."""
+    if APP_ENV == "production":
+        raise HTTPException(404, "Not Found")
+
 @app.get("/debug/cors")
-def debug_cors():
+def debug_cors(_: None = Depends(require_debug_env)):
     return {"ok": True, "origins": ALLOWED_ORIGINS}
 
 @app.get("/debug/resources")
-def debug_resources():
+def debug_resources(_: None = Depends(require_debug_env)):
     """Endpoint de debug para verificar se os recursos estão acessíveis"""
     import os
     from pathlib import Path
@@ -172,32 +392,129 @@ async def http_exc_handler(request: Request, exc: FastHTTPException):
 @app.exception_handler(Exception)
 async def all_exception_handler(request: Request, exc: Exception):
     import traceback
-    logging.getLogger("uvicorn.error").exception(f"[ERROR] Unhandled exception: {exc}")
-    traceback.print_exc()
-    # Retorna resposta com CORS headers mesmo em caso de erro
+    from app.logger import log_error
+    _metrics["errors_total"] += 1
+    log_error(f"Unhandled exception: {exc}")
+    logging.getLogger("uvicorn.error").exception("Unhandled exception")
+    tb = traceback.format_exc()
+    logging.getLogger("uvicorn.error").error(tb)
     origin = request.headers.get("origin")
     if origin and origin in ALLOWED_ORIGINS:
         cors_origin = origin
     else:
         cors_origin = ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "*"
-    
     return JSONResponse(
         status_code=500,
-        content={"detail": str(exc) if os.getenv("DEBUG") else "internal_error"},
+        content={
+            "error": "internal_error",
+            "message": "Unexpected server error",
+            **({"detail": str(exc)} if os.getenv("DEBUG") else {}),
+        },
         headers={
             "Access-Control-Allow-Origin": cors_origin,
             "Access-Control-Allow-Credentials": "true",
             "Access-Control-Allow-Methods": "*",
             "Access-Control-Allow-Headers": "*",
-        }
+        },
     )
 
 @app.get("/health")
 def health():
     return {"ok": True}
 
+
+class FrontendErrorBody(BaseModel):
+    message: str = ""
+    stack: Optional[str] = None
+    url: Optional[str] = None
+    user_agent: Optional[str] = None
+
+
+@app.post("/frontend-errors")
+async def frontend_errors(payload: FrontendErrorBody, request: Request):
+    """Recebe erros do frontend e registra no log estruturado (observabilidade/suporte)."""
+    from app.logger import log_error
+    msg = f"Frontend error: {payload.message or 'unknown'}"
+    if payload.url:
+        msg += f" url={payload.url}"
+    log_error(msg)
+    if payload.stack:
+        logging.getLogger("uvicorn.error").error(f"[FRONTEND STACK] {payload.stack}")
+    return {"ok": True}
+
+
+@app.get("/metrics")
+def metrics(db: Session = Depends(get_db)):
+    """Métricas básicas para observabilidade: requests_total, errors_total, active_tenants, active_users."""
+    active_tenants = db.query(Tenant).filter(Tenant.status == "active").count()
+    active_users = db.query(User).filter(User.is_active == True).count()
+    return {
+        "requests_total": _metrics["requests_total"],
+        "errors_total": _metrics["errors_total"],
+        "active_tenants": active_tenants,
+        "active_users": active_users,
+    }
+
+
+@app.get("/readiness")
+def readiness(db: Session = Depends(get_db)):
+    """
+    Verificação operacional para deploy/orquestração.
+    Não usar para lógica de negócio. ok=false se faltar algo crítico (DB, platform_admin, planos).
+    """
+    warnings: List[str] = []
+    database_ok = False
+    has_platform_admin = False
+    has_plans = False
+    try:
+        db.execute(select(1))
+        database_ok = True
+    except Exception as e:
+        logging.getLogger("uvicorn.error").warning("[readiness] database check failed: %s", e)
+        return {
+            "ok": False,
+            "app_env": APP_ENV,
+            "database": False,
+            "has_platform_admin": False,
+            "has_plans": False,
+            "stripe_configured": bool(os.getenv("STRIPE_SECRET_KEY", "").strip()),
+            "smtp_configured": bool(os.getenv("SMTP_HOST", "").strip() and os.getenv("SMTP_USER", "").strip()),
+            "debug_protected": APP_ENV == "production",
+            "warnings": ["database unreachable"],
+        }
+    try:
+        has_platform_admin = count_platform_admins(db) >= 1
+        plans_count = db.query(Plan).count()
+        has_plans = plans_count >= 1
+        if not has_plans:
+            warnings.append("nenhum plano cadastrado")
+        if not has_platform_admin:
+            warnings.append("nenhum platform_admin")
+    except Exception as e:
+        logging.getLogger("uvicorn.error").warning("[readiness] query check failed: %s", e)
+        warnings.append("erro ao verificar dados: " + str(e))
+    stripe_ok = bool(os.getenv("STRIPE_SECRET_KEY", "").strip())
+    smtp_ok = bool(os.getenv("SMTP_HOST", "").strip() and os.getenv("SMTP_USER", "").strip())
+    if not stripe_ok:
+        warnings.append("Stripe não configurado")
+    if not smtp_ok:
+        warnings.append("SMTP global não configurado")
+    ok = database_ok and has_platform_admin and has_plans
+    return {
+        "ok": ok,
+        "app_env": APP_ENV,
+        "database": database_ok,
+        "has_platform_admin": has_platform_admin,
+        "has_plans": has_plans,
+        "stripe_configured": stripe_ok,
+        "smtp_configured": smtp_ok,
+        "debug_protected": APP_ENV == "production",
+        "warnings": warnings,
+    }
+
+
 @app.get("/debug/no-automation")
-def debug_no_automation(reload: bool = False):
+def debug_no_automation(reload: bool = False, _: None = Depends(require_debug_env)):
     """Lista de números sem automação (human-only)."""
     if reload:
         _load_no_automation(force_reload=True)
@@ -210,7 +527,7 @@ def debug_no_automation(reload: bool = False):
     }
 
 @app.get("/debug/blocklist")
-def debug_blocklist(reload: bool = False):
+def debug_blocklist(reload: bool = False, _: None = Depends(require_debug_env)):
     """
     Endpoint de debug para verificar o status da blocklist.
     
@@ -236,9 +553,27 @@ def debug_blocklist(reload: bool = False):
 from app.routers import takeover
 from app.routers import tasks
 from app.routers import crm
+from app.routers import admin_tenants
+from app.routers import admin_plans
+from app.routers import billing
+from app.routers import admin_audit
+from app.routers import notifications as notifications_router
 app.include_router(takeover.router)
 app.include_router(tasks.router)
 app.include_router(crm.router)
+app.include_router(admin_tenants.router)
+app.include_router(admin_plans.router)
+app.include_router(billing.router)
+app.include_router(admin_audit.router)
+app.include_router(notifications_router.router)
+from app.routers import invite_auth
+from app.routers import dashboard as dashboard_router
+from app.routers import tenant_settings as tenant_settings_router
+from app.routers import analytics as analytics_router
+app.include_router(invite_auth.router)
+app.include_router(dashboard_router.router)
+app.include_router(tenant_settings_router.router)
+app.include_router(analytics_router.router)
 # ---------------------------------------------
 
 # -----------------------------
@@ -386,6 +721,347 @@ def _fix_threads_takeover_columns(db: Session) -> None:
     db.execute(text("ALTER TABLE threads ADD COLUMN IF NOT EXISTS last_human_message_at TIMESTAMP WITH TIME ZONE;"))
     db.execute(text("ALTER TABLE threads ADD COLUMN IF NOT EXISTS last_user_message_at TIMESTAMP WITH TIME ZONE;"))
     db.commit()
+
+
+def _fix_tenant_agent_columns(db: Session) -> None:
+    """
+    Garante colunas multi-tenant em users, threads e contacts.
+    Idempotente: pode rodar várias vezes.
+    Não cria tabelas tenants/agents (feito por Base.metadata.create_all).
+    """
+    # PostgreSQL e SQLite 3.35+ aceitam ADD COLUMN IF NOT EXISTS
+    db.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id INTEGER REFERENCES tenants(id);"))
+    db.execute(text("ALTER TABLE threads ADD COLUMN IF NOT EXISTS tenant_id INTEGER REFERENCES tenants(id);"))
+    db.execute(text("ALTER TABLE threads ADD COLUMN IF NOT EXISTS agent_id INTEGER REFERENCES agents(id);"))
+    db.execute(text("ALTER TABLE contacts ADD COLUMN IF NOT EXISTS tenant_id INTEGER REFERENCES tenants(id);"))
+    db.commit()
+
+
+def _fix_agents_is_active(db: Session) -> None:
+    """Garante coluna is_active em agents (desativação lógica). Idempotente."""
+    dialect = db.get_bind().dialect.name if hasattr(db.get_bind(), "dialect") else ""
+    try:
+        if dialect == "postgresql":
+            db.execute(text("ALTER TABLE agents ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT true NOT NULL;"))
+        else:
+            # SQLite não suporta IF NOT EXISTS em ADD COLUMN; ignora se coluna já existir
+            db.execute(text("ALTER TABLE agents ADD COLUMN is_active INTEGER DEFAULT 1 NOT NULL;"))
+    except Exception as e:
+        if "duplicate column" in str(e).lower() or "already exists" in str(e).lower():
+            pass
+        else:
+            raise
+    db.commit()
+
+
+def _ensure_default_tenant_and_agent(db: Session) -> None:
+    """
+    Cria tenant default e agent default; associa usuário principal e preenche
+    tenant_id/agent_id em threads e contacts existentes. Idempotente.
+    """
+    # 1) Garante tenant default
+    default_tenant = db.execute(select(Tenant).where(Tenant.slug == "default")).scalar_one_or_none()
+    if not default_tenant:
+        default_tenant = Tenant(slug="default", name="Default", status="active")
+        db.add(default_tenant)
+        db.commit()
+        db.refresh(default_tenant)
+        print("[TENANT] Criado tenant default")
+
+    # 2) Usuário principal: Admin ou INBOX_OWNER_EMAIL
+    owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
+    owner_user = db.execute(select(User).where(User.email == owner_email)).scalar_one_or_none()
+    if not owner_user:
+        owner_user = db.execute(select(User).where(User.email == "Admin")).scalar_one_or_none()
+    if not owner_user:
+        return
+
+    if not owner_user.tenant_id:
+        owner_user.tenant_id = default_tenant.id
+        db.commit()
+        db.refresh(owner_user)
+        print(f"[TENANT] Usuário {owner_user.email} associado ao tenant default")
+
+    # 3) Garante agent default para o tenant
+    default_agent = (
+        db.execute(select(Agent).where(Agent.tenant_id == default_tenant.id)).scalar_one_or_none()
+    )
+    if not default_agent:
+        phone = os.getenv("TWILIO_WHATSAPP_FROM") or os.getenv("ZAPI_INSTANCE_ID") or ""
+        if phone and hasattr(phone, "replace"):
+            phone = str(phone).replace("whatsapp:", "").strip()
+        default_agent = Agent(
+            tenant_id=default_tenant.id,
+            name="Default Agent",
+            slug="default",
+            owner_user_id=owner_user.id,
+            whatsapp_phone_e164=phone or None,
+        )
+        db.add(default_agent)
+        db.commit()
+        db.refresh(default_agent)
+        print("[TENANT] Criado agent default")
+
+    # 4) Preenche threads sem tenant_id/agent_id
+    threads_updated = (
+        db.query(Thread)
+        .filter(Thread.tenant_id.is_(None))
+        .update(
+            {Thread.tenant_id: default_tenant.id, Thread.agent_id: default_agent.id},
+            synchronize_session="fetch",
+        )
+    )
+    if threads_updated:
+        db.commit()
+        print(f"[TENANT] Atualizadas {threads_updated} threads com tenant/agent default")
+
+    # 5) Preenche contacts.tenant_id a partir da thread
+    contacts_without_tenant = db.query(Contact).filter(Contact.tenant_id.is_(None)).all()
+    filled = 0
+    for c in contacts_without_tenant:
+        thread = db.get(Thread, c.thread_id)
+        if thread and thread.tenant_id is not None:
+            c.tenant_id = thread.tenant_id
+            filled += 1
+    if filled:
+        db.commit()
+        print(f"[TENANT] Atualizados {filled} contatos com tenant_id")
+
+
+# Feature flags padrão por tenant (Fase 4a)
+DEFAULT_TENANT_FEATURES = [
+    ("chat", True),
+    ("crm", True),
+    ("catalog", True),
+    ("takeover", True),
+    ("stats", True),
+    ("tasks", False),
+    ("kanban", False),
+]
+
+
+def _ensure_default_tenant_features(db: Session) -> None:
+    """
+    Garante que cada tenant tenha todas as features padrão.
+    Idempotente: cria apenas as que não existirem.
+    """
+    tenants = db.query(Tenant).all()
+    for tenant in tenants:
+        for feature_key, enabled in DEFAULT_TENANT_FEATURES:
+            existing = (
+                db.query(TenantFeature)
+                .filter(TenantFeature.tenant_id == tenant.id, TenantFeature.feature_key == feature_key)
+                .first()
+            )
+            if not existing:
+                db.add(TenantFeature(tenant_id=tenant.id, feature_key=feature_key, enabled=enabled))
+    db.commit()
+
+
+# ---------- Planos (Fase 5) ----------
+DEFAULT_PLANS_SPEC = [
+    {
+        "key": "starter",
+        "name": "Starter",
+        "description": "Plano inicial",
+        "features": [
+            ("chat", True), ("crm", True), ("catalog", True),
+            ("takeover", False), ("stats", False), ("tasks", False), ("kanban", False),
+        ],
+        "limits": [
+            ("max_agents", 1), ("max_internal_users", 1),
+            ("max_threads_month", 500), ("max_messages_month", 2000), ("max_contacts", 500),
+        ],
+    },
+    {
+        "key": "pro",
+        "name": "Pro",
+        "description": "Plano profissional",
+        "features": [
+            ("chat", True), ("crm", True), ("catalog", True),
+            ("takeover", True), ("stats", True), ("tasks", True), ("kanban", False),
+        ],
+        "limits": [
+            ("max_agents", 3), ("max_internal_users", 5),
+            ("max_threads_month", 5000), ("max_messages_month", 20000), ("max_contacts", 5000),
+        ],
+    },
+    {
+        "key": "enterprise",
+        "name": "Enterprise",
+        "description": "Plano enterprise",
+        "features": [
+            ("chat", True), ("crm", True), ("catalog", True),
+            ("takeover", True), ("stats", True), ("tasks", True), ("kanban", True),
+        ],
+        "limits": [
+            ("max_agents", 999), ("max_internal_users", 999),
+            ("max_threads_month", 999999), ("max_messages_month", 999999), ("max_contacts", 999999),
+        ],
+    },
+]
+
+
+def _ensure_default_plans(db: Session) -> None:
+    """Cria planos starter, pro, enterprise com features e limits. Idempotente."""
+    for spec in DEFAULT_PLANS_SPEC:
+        plan = db.query(Plan).filter(Plan.key == spec["key"]).first()
+        if not plan:
+            plan = Plan(
+                key=spec["key"],
+                name=spec["name"],
+                description=spec.get("description"),
+                status="active",
+            )
+            db.add(plan)
+            db.commit()
+            db.refresh(plan)
+        for fk, enabled in spec["features"]:
+            pf = db.query(PlanFeature).filter(PlanFeature.plan_id == plan.id, PlanFeature.feature_key == fk).first()
+            if not pf:
+                db.add(PlanFeature(plan_id=plan.id, feature_key=fk, enabled=enabled))
+        for lk, lv in spec["limits"]:
+            pl = db.query(PlanLimit).filter(PlanLimit.plan_id == plan.id, PlanLimit.limit_key == lk).first()
+            if not pl:
+                db.add(PlanLimit(plan_id=plan.id, limit_key=lk, limit_value=lv))
+    db.commit()
+
+
+def _ensure_default_tenant_plan(db: Session) -> None:
+    """Garante que todo tenant tenha um plano ativo. Default = starter. Idempotente."""
+    starter = db.query(Plan).filter(Plan.key == "starter").first()
+    if not starter:
+        return
+    for tenant in db.query(Tenant).all():
+        tp = db.query(TenantPlan).filter(TenantPlan.tenant_id == tenant.id).first()
+        if not tp:
+            db.add(TenantPlan(tenant_id=tenant.id, plan_id=starter.id, status="active"))
+    db.commit()
+
+
+def _fix_plan_stripe_columns(db: Session) -> None:
+    """Adiciona colunas Stripe em plans se não existirem (Fase 6). Idempotente."""
+    dialect = db.get_bind().dialect.name if hasattr(db.get_bind(), "dialect") else ""
+    if dialect == "postgresql":
+        try:
+            db.execute(text("ALTER TABLE plans ADD COLUMN IF NOT EXISTS stripe_product_id VARCHAR(255);"))
+            db.execute(text("ALTER TABLE plans ADD COLUMN IF NOT EXISTS stripe_price_id VARCHAR(255);"))
+        except Exception:
+            pass
+    else:
+        for col in ("stripe_product_id", "stripe_price_id"):
+            try:
+                db.execute(text(f"ALTER TABLE plans ADD COLUMN {col} VARCHAR(255);"))
+            except Exception as e:
+                if "duplicate" not in str(e).lower() and "already exists" not in str(e).lower():
+                    raise
+    db.commit()
+
+
+def _fix_tenant_billing_columns(db: Session) -> None:
+    """Adiciona colunas grace/override em tenant_billing (Fase 8). Idempotente."""
+    dialect = db.get_bind().dialect.name if hasattr(db.get_bind(), "dialect") else ""
+    if dialect == "postgresql":
+        for col_name, col_type in [
+            ("grace_until", "TIMESTAMP WITH TIME ZONE"),
+            ("billing_override_status", "VARCHAR(32)"),
+            ("billing_override_reason", "VARCHAR(512)"),
+        ]:
+            try:
+                db.execute(text(f"ALTER TABLE tenant_billing ADD COLUMN IF NOT EXISTS {col_name} {col_type};"))
+            except Exception:
+                pass
+    else:
+        for col_name, col_type in [
+            ("grace_until", "DATETIME"),
+            ("billing_override_status", "VARCHAR(32)"),
+            ("billing_override_reason", "VARCHAR(512)"),
+        ]:
+            try:
+                db.execute(text(f"ALTER TABLE tenant_billing ADD COLUMN {col_name} {col_type};"))
+            except Exception as e:
+                if "duplicate" not in str(e).lower() and "already exists" not in str(e).lower():
+                    raise
+    db.commit()
+
+
+def _fix_user_role(db: Session) -> None:
+    """Adiciona coluna role em users e seed (Fase 10). Idempotente."""
+    dialect = db.get_bind().dialect.name if hasattr(db.get_bind(), "dialect") else ""
+    if dialect == "postgresql":
+        try:
+            db.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(32);"))
+        except Exception:
+            pass
+    else:
+        try:
+            db.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR(32);"))
+        except Exception as e:
+            if "duplicate" not in str(e).lower() and "already exists" not in str(e).lower():
+                raise
+    db.commit()
+    owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
+    for u in db.query(User).filter(User.role.is_(None)).all():
+        if u.email == owner_email:
+            u.role = "platform_admin"
+        elif u.tenant_id is not None:
+            u.role = "tenant_admin"
+        else:
+            u.role = "member"
+    db.commit()
+
+
+def _fix_user_is_active(db: Session) -> None:
+    """Adiciona coluna is_active em users (Fase 12). Idempotente. Default TRUE."""
+    dialect = db.get_bind().dialect.name if hasattr(db.get_bind(), "dialect") else ""
+    if dialect == "postgresql":
+        try:
+            db.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;"))
+        except Exception:
+            pass
+    else:
+        try:
+            db.execute(text("ALTER TABLE users ADD COLUMN is_active BOOLEAN DEFAULT 1;"))
+        except Exception as e:
+            if "duplicate" not in str(e).lower() and "already exists" not in str(e).lower():
+                raise
+        db.execute(text("UPDATE users SET is_active = 1 WHERE is_active IS NULL"))
+    db.commit()
+
+
+def _fix_user_session_invalid_before(db: Session) -> None:
+    """Adiciona coluna session_invalid_before em users (Fase 14). Idempotente."""
+    dialect = db.get_bind().dialect.name if hasattr(db.get_bind(), "dialect") else ""
+    if dialect == "postgresql":
+        try:
+            db.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS session_invalid_before TIMESTAMP WITH TIME ZONE;"))
+        except Exception:
+            pass
+    else:
+        try:
+            db.execute(text("ALTER TABLE users ADD COLUMN session_invalid_before DATETIME;"))
+        except Exception as e:
+            if "duplicate" not in str(e).lower() and "already exists" not in str(e).lower():
+                raise
+    db.commit()
+
+
+def _fix_invite_cancelled_at(db: Session) -> None:
+    """Adiciona coluna cancelled_at em tenant_user_invites (Fase 15). Idempotente."""
+    dialect = db.get_bind().dialect.name if hasattr(db.get_bind(), "dialect") else ""
+    if dialect == "postgresql":
+        try:
+            db.execute(text("ALTER TABLE tenant_user_invites ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP WITH TIME ZONE;"))
+        except Exception:
+            pass
+    else:
+        try:
+            db.execute(text("ALTER TABLE tenant_user_invites ADD COLUMN cancelled_at DATETIME;"))
+        except Exception as e:
+            if "duplicate" not in str(e).lower() and "already exists" not in str(e).lower():
+                raise
+    db.commit()
+
 
 def _fix_contacts_table(db: Session) -> None:
     """
@@ -720,6 +1396,14 @@ def _update_existing_contacts(db: Session) -> None:
         db.commit()
         print(f"✅ Atualizados {updated_count} contatos com nomes melhores")
 
+def _is_sqlite(db: Session) -> bool:
+    """True se o banco for SQLite (migrações raw PostgreSQL são ignoradas)."""
+    try:
+        return (db.get_bind().dialect.name if hasattr(db.get_bind(), "dialect") else "") == "sqlite"
+    except Exception:
+        return False
+
+
 @app.on_event("startup")
 def seed_user_and_migrate():
     # Carrega blocklist e lista no-automation
@@ -728,55 +1412,143 @@ def seed_user_and_migrate():
     
     db = SessionLocal()
     try:
-        # Migrações
-        _fix_threads_meta(db)
-        _fix_messages_is_human(db)
-        _fix_messages_media_columns(db)  # Garante colunas de mídia em messages
-        _fix_messages_external_id(db)  # external_id para dedup Z-API
-        _fix_threads_takeover_columns(db)  # human_takeover_until, last_*_message_at
-        _fix_contacts_table(db)  # Garante que contacts tenha todas as colunas
-        _update_existing_contacts(db)  # Atualiza contatos existentes
-        
-        # seed - cria usuário Admin se não existir
-        admin_user = db.execute(
-            select(User).where(User.email == "Admin")
-        ).scalar_one_or_none()
-        if not admin_user:
-            admin_user = User(email="Admin", password_hash=hash_password("Admin"))
-            db.add(admin_user)
-            db.commit()
-            db.refresh(admin_user)
-        
-        # Migra threads do usuário antigo (dev@local.com) para Admin
-        old_user = db.execute(
-            select(User).where(User.email == "dev@local.com")
-        ).scalar_one_or_none()
-        
-        if old_user and old_user.id != admin_user.id:
-            # Migra threads
-            threads_to_migrate = db.query(Thread).filter(Thread.user_id == old_user.id).all()
-            if threads_to_migrate:
-                for thread in threads_to_migrate:
-                    thread.user_id = admin_user.id
+        # Migrações (apenas PostgreSQL; com SQLite o schema já vem de Base.metadata.create_all)
+        if not _is_sqlite(db):
+            _fix_threads_meta(db)
+            _fix_messages_is_human(db)
+            _fix_messages_media_columns(db)  # Garante colunas de mídia em messages
+            _fix_messages_external_id(db)  # external_id para dedup Z-API
+            _fix_threads_takeover_columns(db)  # human_takeover_until, last_*_message_at
+            _fix_contacts_table(db)  # Garante que contacts tenha todas as colunas
+            _update_existing_contacts(db)  # Atualiza contatos existentes
+            _fix_tenant_agent_columns(db)  # Colunas multi-tenant (users, threads, contacts)
+            _fix_agents_is_active(db)  # agents.is_active para desativação lógica
+        # SQLite: garantir coluna is_active em agents (dev.db pode ter sido criado antes do campo)
+        if _is_sqlite(db):
+            _fix_agents_is_active(db)
+
+        # Seed de desenvolvimento: apenas quando APP_ENV != production.
+        # Em produção não criamos admin@local.dev, member@local.dev nem tenant default; use bootstrap (BOOTSTRAP_ON_START) se precisar do primeiro admin.
+        _is_dev = os.getenv("APP_ENV", "development").strip().lower() != "production"
+        if _is_dev:
+            # Usuário Admin (compatibilidade legado)
+            admin_user = db.execute(
+                select(User).where(User.email == "Admin")
+            ).scalar_one_or_none()
+            if not admin_user:
+                admin_user = User(email="Admin", password_hash=hash_password("Admin"))
+                db.add(admin_user)
                 db.commit()
-                print(f"✅ Migradas {len(threads_to_migrate)} threads de {old_user.email} para Admin")
-            
-            # Migra contacts
-            contacts_to_migrate = db.query(Contact).filter(Contact.user_id == old_user.id).all()
-            if contacts_to_migrate:
-                for contact in contacts_to_migrate:
-                    contact.user_id = admin_user.id
+                db.refresh(admin_user)
+
+            # Migra threads do usuário antigo (dev@local.com) para Admin
+            old_user = db.execute(
+                select(User).where(User.email == "dev@local.com")
+            ).scalar_one_or_none()
+            if old_user and admin_user and old_user.id != admin_user.id:
+                threads_to_migrate = db.query(Thread).filter(Thread.user_id == old_user.id).all()
+                if threads_to_migrate:
+                    for thread in threads_to_migrate:
+                        thread.user_id = admin_user.id
+                    db.commit()
+                    print(f"✅ Migradas {len(threads_to_migrate)} threads de {old_user.email} para Admin")
+                contacts_to_migrate = db.query(Contact).filter(Contact.user_id == old_user.id).all()
+                if contacts_to_migrate:
+                    for contact in contacts_to_migrate:
+                        contact.user_id = admin_user.id
+                    db.commit()
+                    print(f"✅ Migrados {len(contacts_to_migrate)} contatos de {old_user.email} para Admin")
+
+            # Tenant default e agent default (só em dev)
+            _ensure_default_tenant_and_agent(db)
+            dev_email = os.getenv("DEV_LOGIN_EMAIL", "admin@local.dev")
+            dev_user = db.execute(select(User).where(User.email == dev_email)).scalar_one_or_none()
+            if not dev_user:
+                default_tenant = db.execute(select(Tenant).where(Tenant.slug == "default")).scalar_one_or_none()
+                dev_user = User(
+                    email=dev_email,
+                    password_hash=hash_password(os.getenv("DEV_LOGIN_PASSWORD", "Admin")),
+                    tenant_id=default_tenant.id if default_tenant else None,
+                    role="platform_admin",
+                    is_active=True,
+                )
+                db.add(dev_user)
                 db.commit()
-                print(f"✅ Migrados {len(contacts_to_migrate)} contatos de {old_user.email} para Admin")
-        
-        # migração leve
-        _fix_threads_meta(db)
+                db.refresh(dev_user)
+                print(f"[SEED] Usuário de desenvolvimento: {dev_email}")
+            member_email = os.getenv("DEV_MEMBER_EMAIL", "member@local.dev")
+            member_user = db.execute(select(User).where(User.email == member_email)).scalar_one_or_none()
+            if not member_user:
+                default_tenant = db.execute(select(Tenant).where(Tenant.slug == "default")).scalar_one_or_none()
+                member_user = User(
+                    email=member_email,
+                    password_hash=hash_password(os.getenv("DEV_MEMBER_PASSWORD", "Member")),
+                    tenant_id=default_tenant.id if default_tenant else None,
+                    role="member",
+                    is_active=True,
+                )
+                db.add(member_user)
+                db.commit()
+                db.refresh(member_user)
+                print(f"[SEED] Usuário member de teste: {member_email}")
+
+        # Feature flags padrão por tenant (sempre, para tenants existentes)
+        _ensure_default_tenant_features(db)
+        # Planos e associação tenant -> plano
+        _ensure_default_plans(db)
+        _ensure_default_tenant_plan(db)
+        _fix_plan_stripe_columns(db)
+        _fix_tenant_billing_columns(db)
+        _fix_user_role(db)
+        _fix_user_is_active(db)
+        _fix_user_session_invalid_before(db)
+        _fix_invite_cancelled_at(db)
+
+        # Bootstrap seguro de produção: primeiro platform_admin apenas quando explicitamente solicitado
+        _app_env = os.getenv("APP_ENV", "development").strip().lower()
+        _bootstrap_on = (os.getenv("BOOTSTRAP_ON_START", "").strip().lower() in ("true", "1", "yes"))
+        _bootstrap_email = (os.getenv("BOOTSTRAP_PLATFORM_ADMIN_EMAIL", "") or "").strip().lower()
+        _bootstrap_password = (os.getenv("BOOTSTRAP_PLATFORM_ADMIN_PASSWORD", "") or "").strip()
+        if _app_env == "production" and _bootstrap_on and _bootstrap_email and _bootstrap_password:
+            n_admins = count_platform_admins(db)
+            if n_admins == 0:
+                existing = db.execute(select(User).where(User.email == _bootstrap_email)).scalar_one_or_none()
+                if not existing:
+                    bootstrap_user = User(
+                        email=_bootstrap_email,
+                        password_hash=hash_password(_bootstrap_password),
+                        tenant_id=None,
+                        role="platform_admin",
+                        is_active=True,
+                    )
+                    db.add(bootstrap_user)
+                    db.commit()
+                    db.refresh(bootstrap_user)
+                    logging.getLogger("uvicorn.error").info(
+                        "[BOOTSTRAP] Primeiro platform_admin criado: %s (id=%s). Defina BOOTSTRAP_ON_START=false após o primeiro deploy.",
+                        _bootstrap_email,
+                        bootstrap_user.id,
+                    )
+                else:
+                    logging.getLogger("uvicorn.error").warning(
+                        "[BOOTSTRAP] BOOTSTRAP_ON_START ativo mas e-mail %s já existe; nenhum usuário criado.",
+                        _bootstrap_email,
+                    )
+            else:
+                logging.getLogger("uvicorn.error").info(
+                    "[BOOTSTRAP] Já existem %s platform_admin(s); bootstrap ignorado.",
+                    n_admins,
+                )
+
+        # migração leve (apenas PostgreSQL)
+        if not _is_sqlite(db):
+            _fix_threads_meta(db)
     finally:
         db.close()
 
 # Endpoint manual caso queira rodar o fix on-demand
 @app.get("/debug/fix-threads-meta")
-def debug_fix_threads_meta(db: Session = Depends(get_db)):
+def debug_fix_threads_meta(db: Session = Depends(get_db), _: None = Depends(require_debug_env)):
     try:
         _fix_threads_meta(db)
         return {"ok": True, "fixed": True}
@@ -785,7 +1557,7 @@ def debug_fix_threads_meta(db: Session = Depends(get_db)):
         raise HTTPException(500, f"fix_failed: {e}")
 
 @app.get("/debug/fix-contacts-table")
-def debug_fix_contacts_table(db: Session = Depends(get_db)):
+def debug_fix_contacts_table(db: Session = Depends(get_db), _: None = Depends(require_debug_env)):
     """Endpoint para executar migração de contacts manualmente"""
     try:
         _fix_contacts_table(db)
@@ -795,7 +1567,7 @@ def debug_fix_contacts_table(db: Session = Depends(get_db)):
         raise HTTPException(500, f"fix_failed: {e}")
 
 @app.get("/debug/update-contacts-names")
-def debug_update_contacts_names(db: Session = Depends(get_db)):
+def debug_update_contacts_names(db: Session = Depends(get_db), _: None = Depends(require_debug_env)):
     """Endpoint para atualizar nomes de contatos existentes manualmente"""
     try:
         _update_existing_contacts(db)
@@ -805,7 +1577,7 @@ def debug_update_contacts_names(db: Session = Depends(get_db)):
         raise HTTPException(500, f"update_failed: {e}")
 
 @app.get("/debug/fix-messages-media")
-def debug_fix_messages_media(db: Session = Depends(get_db)):
+def debug_fix_messages_media(db: Session = Depends(get_db), _: None = Depends(require_debug_env)):
     """Endpoint para executar migração de colunas de mídia em messages manualmente"""
     try:
         _fix_messages_media_columns(db)
@@ -817,20 +1589,163 @@ def debug_fix_messages_media(db: Session = Depends(get_db)):
 # -----------------------------
 # Auth
 # -----------------------------
+def _branding_from_tenant_settings(db: Session, tenant_id: int) -> Optional[BrandingOut]:
+    """
+    Fonte única de verdade para branding (piloto/produção): TenantSettings.
+    O que é salvo em Settings (tenant) reflete aqui; tenant.settings['branding'] é apenas fallback legado.
+    Mapeia brand_name -> title/company_name, brand_logo_url -> logo_url/favicon_url, primary_color.
+    """
+    row = db.query(TenantSettings).filter(TenantSettings.tenant_id == tenant_id).first()
+    if not row:
+        return None
+    if not any([getattr(row, "brand_name", None), getattr(row, "brand_logo_url", None), getattr(row, "primary_color", None)]):
+        return None
+    name = (row.brand_name or "").strip() or None
+    logo = (row.brand_logo_url or "").strip() or None
+    color = (row.primary_color or "").strip() or None
+    return BrandingOut(
+        title=name,
+        company_name=name,
+        logo_url=logo,
+        favicon_url=logo,  # frontend usa favicon_url; reutilizar logo quando não houver favicon dedicado
+        primary_color=color,
+    )
+
+
+def _tenant_branding_from_settings(tenant) -> Optional[BrandingOut]:
+    """Fallback: extrai branding de tenant.settings['branding'] (legado). Não usar para nova configuração."""
+    s = getattr(tenant, "settings", None)
+    if not isinstance(s, dict):
+        return None
+    b = s.get("branding")
+    if not isinstance(b, dict):
+        return None
+    return BrandingOut(
+        title=b.get("title"),
+        company_name=b.get("company_name"),
+        logo_url=b.get("logo_url"),
+        favicon_url=b.get("favicon_url"),
+        primary_color=b.get("primary_color"),
+    )
+
+
+def _build_redirect_url(tenant_slug: Optional[str]) -> Optional[str]:
+    """
+    Monta redirect_url pós-login: mesmo domínio + hash /#/chat (Opção A — path/hash).
+    Evita subdomínio para não complicar sessão/cookies nesta fase.
+    """
+    if not tenant_slug:
+        return None
+    base = (os.getenv("PUBLIC_BASE_URL") or "").rstrip("/")
+    if not base:
+        return None
+    return f"{base}/#/chat"
+
+
 @app.post("/auth/login", response_model=LoginResponse)
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
+    from app.logger import log_info
     u = db.execute(select(User).where(User.email == payload.email)).scalar_one_or_none()
     if not u or not verify_password(payload.password, u.password_hash):
         raise HTTPException(401, "Invalid credentials")
-    return LoginResponse(token=create_token(u.id))
+    if getattr(u, "is_active", True) is False:
+        raise HTTPException(403, "User account is disabled")
+    tenant_id = getattr(u, "tenant_id", None)
+    tenant_slug = None
+    tenant_name = None
+    if tenant_id:
+        tenant = db.get(Tenant, tenant_id)
+        if tenant:
+            tenant_slug = tenant.slug
+            tenant_name = tenant.name
+    log_info("Login", tenant_id=tenant_id, user_id=u.id)
+    redirect_url = _build_redirect_url(tenant_slug)
+    return LoginResponse(
+        token=create_token(u.id, tenant_id),
+        tenant_id=tenant_id,
+        tenant_slug=tenant_slug,
+        tenant_name=tenant_name,
+        redirect_url=redirect_url,
+    )
+
+
+@app.post("/auth/logout")
+def logout(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Invalida sessões do usuário atual (session_invalid_before = now). Fase 14."""
+    from .audit import log_audit_event
+    invalidate_user_sessions(db, user)
+    db.commit()
+    log_audit_event(
+        db,
+        action="user_logged_out",
+        resource_type="user",
+        resource_id=user.id,
+        tenant_id=getattr(user, "tenant_id", None),
+        user_id=user.id,
+        message="User logged out",
+        payload={},
+    )
+    return {"success": True}
+
+
+class PlanMeOut(BaseModel):
+    """Plano no /me."""
+    id: int
+    key: str
+    name: str
+    status: str
+
 
 class MeOut(BaseModel):
     id: int
     email: str
+    tenant_id: Optional[int] = None
+    tenant: Optional[TenantOut] = None
+    features: Optional[Dict[str, bool]] = None
+    plan: Optional[PlanMeOut] = None
+    limits: Optional[Dict[str, int]] = None
+    role: Optional[str] = None
+    is_platform_admin: bool = False
+    is_tenant_admin: bool = False
+
 
 @app.get("/me", response_model=MeOut)
-def me(user: User = Depends(get_current_user)):
-    return MeOut(id=user.id, email=user.email)
+def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from .plans import get_effective_tenant_features, get_effective_tenant_limits, get_active_plan_for_tenant
+    tenant_id = getattr(user, "tenant_id", None)
+    tenant_out = None
+    if tenant_id:
+        tenant = db.get(Tenant, tenant_id)
+        if tenant:
+            # Fonte única: TenantSettings; fallback para tenant.settings (legado)
+            branding = _branding_from_tenant_settings(db, tenant_id)
+            if branding is None:
+                branding = _tenant_branding_from_settings(tenant)
+            tenant_out = TenantOut(
+                id=tenant.id,
+                slug=tenant.slug,
+                name=tenant.name,
+                branding=branding,
+            )
+    features = get_effective_tenant_features(db, tenant_id)
+    plan_out = None
+    active_plan = get_active_plan_for_tenant(db, tenant_id)
+    if active_plan:
+        plan_out = PlanMeOut(id=active_plan.id, key=active_plan.key, name=active_plan.name, status=active_plan.status or "active")
+    limits = get_effective_tenant_limits(db, tenant_id)
+    role = get_user_role(user)
+    return MeOut(
+        id=user.id,
+        email=user.email,
+        tenant_id=tenant_id,
+        tenant=tenant_out,
+        features=features,
+        plan=plan_out,
+        limits=limits,
+        role=role,
+        is_platform_admin=(role == "platform_admin"),
+        is_tenant_admin=(role in ("platform_admin", "tenant_admin")),
+    )
 
 # -----------------------------
 # SSE infra (tempo real)
@@ -1037,9 +1952,8 @@ async def stream_thread(
         raise HTTPException(HTTP_401_UNAUTHORIZED, "missing token")
 
     user = _user_from_query_token(db, token)
-    t = db.get(Thread, thread_id)
-    if not t:
-        raise HTTPException(404, "Thread not found")
+    check_feature(user, db, "chat")
+    t = _get_tenant_thread_or_404(db, thread_id, user)
 
     q = await _subscribe(thread_id)
 
@@ -1068,20 +1982,49 @@ async def stream_thread(
 # -----------------------------
 # Threads (sem response_model)
 # -----------------------------
+def _get_owned_thread_or_404(db: Session, thread_id: int, user_id: int) -> Thread:
+    """Retorna a thread se existir e pertencer ao usuário; senão levanta 404."""
+    t = db.get(Thread, thread_id)
+    if not t or t.user_id != user_id:
+        raise HTTPException(404, "Thread not found")
+    return t
+
+
+def _get_tenant_thread_or_404(db: Session, thread_id: int, user: User) -> Thread:
+    """
+    Retorna a thread se existir e pertencer ao escopo do usuário (tenant ou user).
+    Se user.tenant_id estiver definido, exige thread.tenant_id == user.tenant_id.
+    Senão, exige thread.user_id == user.id (compatibilidade com usuário sem tenant).
+    """
+    t = db.get(Thread, thread_id)
+    if not t:
+        raise HTTPException(404, "Thread not found")
+    if getattr(user, "tenant_id", None) is not None:
+        if t.tenant_id != user.tenant_id:
+            raise HTTPException(404, "Thread not found")
+    else:
+        if t.user_id != user.id:
+            raise HTTPException(404, "Thread not found")
+    return t
+
+
 @app.get("/threads")
 def list_threads(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    _: None = Depends(require_feature("chat")),
 ):
     from sqlalchemy.orm import joinedload
-    # Retorna todas as conversas para todos os usuários (compartilhadas)
-    rows = (
+    q = (
         db.query(Thread)
-        .options(joinedload(Thread.contact))  # Carrega o contato junto
+        .options(joinedload(Thread.contact))
         .order_by(Thread.id.desc())
-        .all()
     )
-    # Serializa threads (inclui última mensagem)
+    if getattr(user, "tenant_id", None) is not None:
+        q = q.filter(Thread.tenant_id == user.tenant_id)
+    else:
+        q = q.filter(Thread.user_id == user.id)
+    rows = q.all()
     return [_serialize_thread(t, db) for t in rows]
 
 @app.get("/threads/{thread_id}")
@@ -1089,17 +2032,17 @@ def get_thread(
     thread_id: int,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    _: None = Depends(require_feature("chat")),
 ):
     from sqlalchemy.orm import joinedload
-    # Permite acesso a qualquer thread (compartilhada)
+    t = _get_tenant_thread_or_404(db, thread_id, user)
+    # Re-load with contact for serialize
     t = (
         db.query(Thread)
         .options(joinedload(Thread.contact))
         .filter(Thread.id == thread_id)
         .first()
     )
-    if not t:
-        raise HTTPException(404, "Thread not found")
     return _serialize_thread(t, db)
 
 @app.post("/threads")
@@ -1107,8 +2050,19 @@ def create_thread(
     body: ThreadCreate,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    _: None = Depends(require_feature("chat")),
+    __: None = Depends(require_active_subscription),
 ):
+    from .plans import check_tenant_limit_threads_month
+    tenant_id = getattr(user, "tenant_id", None)
+    if tenant_id is not None:
+        check_tenant_limit_threads_month(db, tenant_id)
     t = Thread(user_id=user.id, title=body.title or "Nova conversa")
+    if tenant_id is not None:
+        t.tenant_id = user.tenant_id
+        first_agent = db.query(Agent).filter(Agent.tenant_id == user.tenant_id, Agent.is_active.is_(True)).first()
+        if first_agent:
+            t.agent_id = first_agent.id
     db.add(t)
     db.commit()
     db.refresh(t)
@@ -1120,9 +2074,10 @@ def update_thread_endpoint(
     body: ThreadUpdate,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    _: None = Depends(require_feature("chat")),
 ):
     from sqlalchemy.orm import joinedload
-    # Permite acesso a qualquer thread (compartilhada)
+    _get_tenant_thread_or_404(db, thread_id, user)
     t = (
         db.query(Thread)
         .options(joinedload(Thread.contact))
@@ -1152,11 +2107,12 @@ def update_thread_endpoint(
 
 @app.delete("/threads/{thread_id}", status_code=204)
 def delete_thread(
-    thread_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    thread_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("chat")),
 ):
-    t = db.get(Thread, thread_id)
-    if not t:
-        raise HTTPException(404, "Thread not found")
+    t = _get_tenant_thread_or_404(db, thread_id, user)
     db.query(Message).filter(Message.thread_id == thread_id).delete()
     db.delete(t)
     db.commit()
@@ -1167,11 +2123,12 @@ def delete_thread(
 # -----------------------------
 @app.get("/threads/{thread_id}/messages", response_model=List[MessageRead])
 def get_messages(
-    thread_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    thread_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("chat")),
 ):
-    t = db.get(Thread, thread_id)
-    if not t:
-        raise HTTPException(404, "Thread not found")
+    _get_tenant_thread_or_404(db, thread_id, user)
     msgs = (
         db.query(Message)
         .filter(Message.thread_id == thread_id)
@@ -1199,10 +2156,14 @@ async def send_message(
     body: MessageCreate,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    _: None = Depends(require_feature("chat")),
+    __: None = Depends(require_active_subscription),
 ):
-    t = db.get(Thread, thread_id)
-    if not t:
-        raise HTTPException(404, "Thread not found")
+    t = _get_tenant_thread_or_404(db, thread_id, user)
+    tenant_id = getattr(t, "tenant_id", None)
+    if tenant_id is not None:
+        from .plans import check_tenant_limit_messages_month
+        check_tenant_limit_messages_month(db, tenant_id)
 
     m_user = Message(thread_id=thread_id, role="user", content=body.content)
     db.add(m_user)
@@ -1242,8 +2203,13 @@ async def send_message(
         .all()
     ]
 
+    instructions_override = None
+    if getattr(t, "agent_id", None):
+        agent_obj = db.get(Agent, t.agent_id)
+        if agent_obj and getattr(agent_obj, "prompt_text", None):
+            instructions_override = (agent_obj.prompt_text or "").strip() or None
     await _broadcast(thread_id, {"type": "assistant.typing.start"})
-    reply = await run_llm(body.content, thread_history=hist, takeover=False)
+    reply = await run_llm(body.content, thread_history=hist, takeover=False, instructions_override=instructions_override)
     await _broadcast(thread_id, {"type": "assistant.typing.stop"})
 
     if not reply:
@@ -1289,6 +2255,51 @@ async def send_message(
     )
 
 # -----------------------------
+# Resolução de Agent a partir do webhook (para multi-tenant)
+# -----------------------------
+def resolve_agent_from_webhook(
+    db: Session,
+    *,
+    to_e164: Optional[str] = None,
+    zapi_instance_id: Optional[str] = None,
+) -> tuple:
+    """
+    Resolve o Agent (e seu Tenant) a partir do número de destino ou instance_id do webhook.
+    to_e164: número do negócio que recebeu a mensagem (ex: Twilio "To", Meta display_phone_number).
+    zapi_instance_id: instance_id da Z-API no payload ou env.
+    Retorna (Agent, Tenant). Fallback: tenant default e primeiro agent desse tenant.
+    """
+    # Apenas agents ativos (is_active) entram no fluxo de webhook
+    agent = None
+    def _active_agents():
+        return db.query(Agent).filter(Agent.is_active.is_(True))
+    if zapi_instance_id and str(zapi_instance_id).strip():
+        agent = _active_agents().filter(Agent.zapi_instance_id == str(zapi_instance_id).strip()).first()
+    if not agent and to_e164:
+        normalized_to = _normalize_phone(to_e164)
+        if normalized_to:
+            for a in _active_agents().filter(Agent.whatsapp_phone_e164.isnot(None)).all():
+                if a.whatsapp_phone_e164 and _normalize_phone(a.whatsapp_phone_e164) == normalized_to:
+                    agent = a
+                    break
+            if not agent:
+                agent = _active_agents().filter(Agent.whatsapp_phone_e164 == normalized_to).first()
+    if not agent:
+        default_tenant = db.query(Tenant).filter(Tenant.slug == "default").first()
+        if default_tenant:
+            agent = _active_agents().filter(Agent.tenant_id == default_tenant.id).order_by(Agent.id.asc()).first()
+    if not agent:
+        raise RuntimeError(
+            "resolve_agent_from_webhook: no agent found (zapi_instance_id/to_e164) and no default tenant/agent. "
+            "Garanta que o seed (Fase 2a) tenha criado tenant default e ao menos um agent."
+        )
+    tenant = agent.tenant if hasattr(agent, "tenant") and agent.tenant else db.query(Tenant).filter(Tenant.id == agent.tenant_id).first()
+    if not tenant:
+        raise RuntimeError("resolve_agent_from_webhook: agent has no tenant")
+    return (agent, tenant)
+
+
+# -----------------------------
 # Função reutilizável para processar mensagens WhatsApp
 # -----------------------------
 async def _process_incoming_whatsapp_message(
@@ -1298,60 +2309,49 @@ async def _process_incoming_whatsapp_message(
     medias: list[dict],
     profile_name: str | None,
     db: Session,
-    logger: logging.Logger
+    logger: logging.Logger,
+    to_e164: Optional[str] = None,
+    zapi_instance_id: Optional[str] = None,
 ) -> dict:
     """
-    Processa mensagem recebida via WhatsApp (Twilio ou Z-API).
-    
-    Args:
-        provider_name: "TWILIO" ou "ZAPI" (para logs)
-        from_e164: Número normalizado no formato E.164 (+55...)
-        body_text: Texto da mensagem
-        medias: Lista de mídias [{"url": "...", "type": "audio|image|document", "filename": "...", "mime_type": "..."}]
-        profile_name: Nome do perfil do WhatsApp (opcional)
-        db: Sessão do banco de dados
-        logger: Logger para logs
-    
-    Returns:
-        {"status": "ok", "skipped_llm": bool}
+    Processa mensagem recebida via WhatsApp (Twilio, Meta ou Z-API).
+    to_e164: número do negócio que recebeu (Twilio To, Meta display_phone_number).
+    zapi_instance_id: instance_id Z-API (env no flush do batcher).
     """
     logger.info(
-        "[PROC] Enter _process_incoming_whatsapp_message: to=%s text_len=%d medias=%d",
-        from_e164, len((body_text or "")), len(medias or []),
+        "[PROC] Enter _process_incoming_whatsapp_message: from=%s to=%s text_len=%d medias=%d",
+        from_e164, to_e164 or zapi_instance_id or "n/a", len((body_text or "")), len(medias or []),
     )
     from .models import Contact
 
-    owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
-    owner = db.query(User).filter(User.email == owner_email).first()
-    if not owner:
-        owner = User(email=owner_email, password_hash=hash_password("Admin"))
-        db.add(owner)
-        db.commit()
-        db.refresh(owner)
+    agent, tenant = resolve_agent_from_webhook(db, to_e164=to_e164, zapi_instance_id=zapi_instance_id)
+    ctx = build_agent_context(agent, db)
+    owner = ctx["owner"]
+    tenant = ctx["tenant"] or tenant
+    blocklist_override = ctx["blocklist_override"]
+    no_automation_override = ctx["no_automation_override"]
 
-    # Busca thread existente - SEMPRE normaliza os números do banco para comparação
+    if is_blocked_number(from_e164, blocklist_override=blocklist_override):
+        logger.info(f"[WEBHOOK-{provider_name}] Número bloqueado (agent_id={agent.id})")
+        return {"status": "ignored", "reason": "blocked_number"}
+
+    # Busca thread existente por tenant + número (normalizado)
     t = (
         db.query(Thread)
-        .filter(Thread.user_id == owner.id, Thread.external_user_phone == from_e164)
+        .filter(Thread.tenant_id == tenant.id, Thread.external_user_phone == from_e164)
         .order_by(Thread.id.desc())
         .first()
     )
-    
-    # Se não encontrou, busca normalizando TODOS os números do banco
     if not t:
-        logger.info(f"[WEBHOOK-{provider_name}] Buscando thread para número normalizado: '{from_e164}'")
         all_threads = (
             db.query(Thread)
-            .filter(Thread.user_id == owner.id, Thread.external_user_phone.isnot(None))
+            .filter(Thread.tenant_id == tenant.id, Thread.external_user_phone.isnot(None))
             .all()
         )
-        
         for thread in all_threads:
             if not thread.external_user_phone:
                 continue
-            normalized_db_phone = _normalize_phone(thread.external_user_phone)
-            
-            if normalized_db_phone == from_e164:
+            if _normalize_phone(thread.external_user_phone) == from_e164:
                 logger.info(f"[WEBHOOK-{provider_name}] ✅ Thread encontrada! ID={thread.id}")
                 t = thread
                 if thread.external_user_phone != from_e164:
@@ -1359,33 +2359,8 @@ async def _process_incoming_whatsapp_message(
                     db.commit()
                     db.refresh(thread)
                 break
-        
-        if not t:
-            # Última tentativa: busca em TODAS as threads
-            all_threads_global = (
-                db.query(Thread)
-                .filter(Thread.external_user_phone.isnot(None))
-                .all()
-            )
-            matching_threads = []
-            for thread in all_threads_global:
-                if thread.external_user_phone and _normalize_phone(thread.external_user_phone) == from_e164:
-                    matching_threads.append(thread)
-            
-            if matching_threads:
-                matching_threads.sort(key=lambda x: x.id, reverse=True)
-                t = matching_threads[0]
-                
-                if t.user_id != owner.id:
-                    t.user_id = owner.id
-                
-                if t.external_user_phone != from_e164:
-                    t.external_user_phone = from_e164
-                
-                db.commit()
-                db.refresh(t)
-    
-    # Prepara metadata
+        # Não reutilizar thread de outro tenant (isolamento seguro); só criar nova se não achar no tenant.
+
     meta_data = {}
     if profile_name:
         meta_data["name"] = profile_name
@@ -1393,13 +2368,17 @@ async def _process_incoming_whatsapp_message(
     if from_e164:
         meta_data["wa_id"] = from_e164
         meta_data["phone"] = from_e164
-    
+
     if not t:
+        from .plans import check_tenant_limit_threads_month
+        check_tenant_limit_threads_month(db, tenant.id)
         title = profile_name if profile_name else f"WhatsApp {from_e164[-4:]}"
-        logger.warning(f"[WEBHOOK-{provider_name}] ⚠️ Criando NOVA thread: título='{title}', número='{from_e164}'")
+        logger.warning(f"[WEBHOOK-{provider_name}] ⚠️ Criando NOVA thread: título='{title}', número='{from_e164}' tenant_id={tenant.id} agent_id={agent.id}")
         t = Thread(
-            user_id=owner.id, 
-            title=title, 
+            user_id=owner.id,
+            tenant_id=tenant.id,
+            agent_id=agent.id,
+            title=title,
             external_user_phone=from_e164,
             meta=meta_data if meta_data else None
         )
@@ -1434,12 +2413,18 @@ async def _process_incoming_whatsapp_message(
         if profile_name and (not contact.name or contact.name.startswith("WhatsApp") or contact.name.startswith("Contato ")):
             contact.name = profile_name
             db.commit()
+        if getattr(contact, "tenant_id", None) is None and tenant:
+            contact.tenant_id = tenant.id
+            db.commit()
     elif profile_name:
+        from .plans import check_tenant_limit_contacts
+        check_tenant_limit_contacts(db, tenant.id)
         contact = Contact(
             thread_id=t.id,
             user_id=owner.id,
             phone=from_e164,
             name=profile_name,
+            tenant_id=tenant.id if tenant else None,
         )
         db.add(contact)
         db.commit()
@@ -1470,7 +2455,7 @@ async def _process_incoming_whatsapp_message(
                 else "📎 Recebi sua mídia. Estou analisando, um minuto..."
             )
             try:
-                await asyncio.to_thread(whatsapp_send_text, from_e164, processing_msg, "BOT")
+                await _send_text_via_provider(provider_name, from_e164, processing_msg)
                 _processing_msg_sent_at[key] = now
                 logger.info(f"[WEBHOOK-{provider_name}] Sent processing message to {from_e164}")
             except Exception as e:
@@ -1548,6 +2533,9 @@ async def _process_incoming_whatsapp_message(
 
     logger.info(f"[WEBHOOK-{provider_name}] Contexto para LLM: {len(full_content)} chars, {len(medias)} mídia(s)")
 
+    from .plans import check_tenant_limit_messages_month
+    check_tenant_limit_messages_month(db, tenant.id)
+
     # Cria mensagem
     m_user = Message(
         thread_id=t.id,
@@ -1572,7 +2560,8 @@ async def _process_incoming_whatsapp_message(
     db.refresh(t)
     if getattr(t, "human_takeover", False):
         until = getattr(t, "human_takeover_until", None)
-        if until is not None and now_utc >= until:
+        until_aware = until.replace(tzinfo=timezone.utc) if until and getattr(until, "tzinfo", None) is None else until
+        if until_aware is not None and now_utc >= until_aware:
             t.human_takeover = False
             t.human_takeover_until = None
             db.commit()
@@ -1584,11 +2573,13 @@ async def _process_incoming_whatsapp_message(
         else:
             last_human = getattr(t, "last_human_message_at", None)
             last_user = getattr(t, "last_user_message_at", None)
+            last_human_aware = last_human.replace(tzinfo=timezone.utc) if last_human and getattr(last_human, "tzinfo", None) is None else last_human
+            last_user_aware = last_user.replace(tzinfo=timezone.utc) if last_user and getattr(last_user, "tzinfo", None) is None else last_user
             if (
-                last_human is not None
-                and last_user is not None
-                and last_user > last_human
-                and (now_utc - last_human).total_seconds() / 60.0 >= HUMAN_AUTO_RESUME_USER_WAIT_MINUTES
+                last_human_aware is not None
+                and last_user_aware is not None
+                and last_user_aware > last_human_aware
+                and (now_utc - last_human_aware).total_seconds() / 60.0 >= HUMAN_AUTO_RESUME_USER_WAIT_MINUTES
             ):
                 t.human_takeover = False
                 t.human_takeover_until = None
@@ -1605,8 +2596,43 @@ async def _process_incoming_whatsapp_message(
                 )
                 return {"status": "ok", "skipped_llm": True}
 
-    # Números em NO_AUTOMATION: sem IA, sem catálogo, só humano
-    if is_no_automation_number(from_e164):
+    # Billing bloqueado: aceita mensagem mas envia resposta fixa de indisponibilidade (Fase 7)
+    from app.routers.billing import get_tenant_billing_state
+    billing_state = get_tenant_billing_state(db, tenant.id)
+    if billing_state.get("should_block"):
+        msg_unavailable = (
+            "No momento o atendimento automático está indisponível. "
+            "Por favor, entre em contato com o suporte para regularizar sua assinatura."
+        )
+        try:
+            await _send_text_via_provider(provider_name, from_e164, msg_unavailable)
+        except Exception as send_err:
+            logger.warning("[WEBHOOK-%s] Falha ao enviar msg indisponibilidade: %s", provider_name, send_err)
+        m_assist = Message(thread_id=t.id, role="assistant", content=msg_unavailable, is_human=False)
+        db.add(m_assist)
+        db.commit()
+        logger.info("[WEBHOOK-%s] Billing bloqueado — mensagem de indisponibilidade enviada — tenant=%s", provider_name, tenant.id)
+        try:
+            from app.audit import log_audit_event
+            from app.notifications import create_internal_notification
+            log_audit_event(
+                db, action="tenant_billing_blocked_inbound", resource_type="tenant", resource_id=tenant.id,
+                tenant_id=tenant.id,
+                message="Mensagem inbound bloqueada por billing (tenant em estado bloqueado)",
+                payload={"thread_id": t.id},
+            )
+            create_internal_notification(
+                db, tenant_id=tenant.id, level="critical",
+                title="Billing bloqueado",
+                message="Assinatura bloqueada: mensagens recebidas mas atendimento automático indisponível.",
+                dedupe_same_day=True,
+            )
+        except Exception as audit_err:
+            logger.warning("[WEBHOOK-%s] Audit/notif falhou: %s", provider_name, audit_err)
+        return {"status": "ok", "skipped_llm": True, "reason": "billing_blocked"}
+
+    # Números em NO_AUTOMATION: sem IA, sem catálogo, só humano (agent.settings ou global)
+    if is_no_automation_number(from_e164, no_automation_override=no_automation_override):
         logger.info(
             "[WEBHOOK-%s] Número %s em NO_AUTOMATION — human_takeover=true, sem IA",
             provider_name, from_e164,
@@ -1635,7 +2661,7 @@ async def _process_incoming_whatsapp_message(
             "Vou chamar alguém para te ajudar."
         )
         try:
-            await asyncio.to_thread(whatsapp_send_text, from_e164, msg_wedding, "BOT")
+            await _send_text_via_provider(provider_name, from_e164, msg_wedding)
         except Exception as send_err:
             logger.warning("[WEBHOOK-%s] Falha ao enviar msg casamento: %s", provider_name, send_err)
         m_assist = Message(thread_id=t.id, role="assistant", content=msg_wedding, is_human=False)
@@ -1661,14 +2687,15 @@ async def _process_incoming_whatsapp_message(
             batcher.cancel_flush_and_clear(from_e164)
         return {"status": "ok", "skipped_llm": True, "reason": "wedding_human"}
 
-    # Primeira interação do dia: enviar mensagem de apresentação fixa (cliente pediu que a IA mande essa mensagem)
+    # Primeira interação do dia: mensagem de boas-vindas (agent.welcome_message ou global)
+    welcome_text = ctx["welcome_message"]
     if _is_first_interaction_of_day(db, t.id):
         logger.info("[WEBHOOK-%s] Primeira interação do dia na thread %s — enviando mensagem de boas-vindas", provider_name, t.id)
         try:
-            await asyncio.to_thread(whatsapp_send_text, from_e164, WELCOME_MESSAGE_FIRST_DAY, "BOT")
+            await _send_text_via_provider(provider_name, from_e164, welcome_text)
         except Exception as send_err:
             logger.warning("[WEBHOOK-%s] Falha ao enviar mensagem de boas-vindas: %s", provider_name, send_err)
-        m_welcome = Message(thread_id=t.id, role="assistant", content=WELCOME_MESSAGE_FIRST_DAY, is_human=False)
+        m_welcome = Message(thread_id=t.id, role="assistant", content=welcome_text, is_human=False)
         db.add(m_welcome)
         db.commit()
         db.refresh(m_welcome)
@@ -1679,7 +2706,7 @@ async def _process_incoming_whatsapp_message(
                 "message": {
                     "id": m_welcome.id,
                     "role": "assistant",
-                    "content": WELCOME_MESSAGE_FIRST_DAY,
+                    "content": welcome_text,
                     "created_at": m_welcome.created_at.isoformat() if m_welcome.created_at else None,
                     "is_human": False,
                 },
@@ -1704,9 +2731,9 @@ async def _process_incoming_whatsapp_message(
     except Exception as broadcast_err:
         logger.warning("[WEBHOOK-%s] Broadcast typing.start falhou (ignorando): %s", provider_name, broadcast_err)
     try:
-        logger.info("[LLM] awaiting OpenAI thread=%s", t.id)
+        logger.info("[LLM] awaiting OpenAI thread=%s agent_id=%s", t.id, getattr(agent, "id", None))
         reply = await asyncio.wait_for(
-            run_llm(full_content, thread_history=hist, takeover=False),
+            run_llm(full_content, thread_history=hist, takeover=False, instructions_override=ctx["prompt_text"]),
             timeout=30.0,
         )
         logger.info(
@@ -1743,17 +2770,6 @@ async def _process_incoming_whatsapp_message(
             
             for catalog_name in catalog_matches:
                 try:
-                    catalog_files = {
-                        "agendas_femininas": {
-                            "pdf": "Catalogo agendas femininas.pdf",
-                            "image": "modelos-de-pagina.jpeg"
-                        },
-                        "velas_aromatizadores": {
-                            "pdf": "Catálogo velas e aromatizadores.pdf",
-                            "image": None
-                        }
-                    }
-                    
                     normalized_catalog_name = None
                     catalog_name_lower = catalog_name.lower()
                     if "agenda" in catalog_name_lower or "feminina" in catalog_name_lower:
@@ -1762,68 +2778,66 @@ async def _process_incoming_whatsapp_message(
                         normalized_catalog_name = "velas_aromatizadores"
                     else:
                         normalized_catalog_name = "agendas_femininas"
-                    
-                    if normalized_catalog_name in catalog_files:
-                        files = catalog_files[normalized_catalog_name]
-                        
-                        # Rate-limit catálogo (Z-API): no máximo 1 envio por (phone, catalog_key) a cada 10 min
-                        if provider_name == "ZAPI":
-                            from .services.zapi_batcher import catalog_already_sent_recently, mark_catalog_sent
-                            if await catalog_already_sent_recently(from_e164, normalized_catalog_name):
-                                logger.info(f"[WEBHOOK-ZAPI] Catálogo {normalized_catalog_name} já enviado recentemente para {from_e164}, pulando")
-                                catalogs_sent = True
-                                continue
-                        
-                        # Envia PDF
-                        if "pdf" in files:
-                            from urllib.parse import quote
-                            from pathlib import Path
-                            
-                            pdf_filename = files['pdf']
-                            pdf_url = f"{public_url}/resources/{quote(pdf_filename)}"
-                            
-                            resources_dir = Path(__file__).parent / "resources" / "catalogos"
-                            pdf_path = resources_dir / pdf_filename
-                            pdf_size_mb = 0
-                            if pdf_path.exists():
-                                pdf_size_mb = pdf_path.stat().st_size / (1024 * 1024)
-                            
-                            if pdf_size_mb > 15:
-                                logger.warning(f"[WEBHOOK-{provider_name}] ⚠️ PDF muito grande ({pdf_size_mb:.2f} MB). Enviando link.")
-                                try:
-                                    pdf_info_msg = f"📄 O catálogo completo em PDF ({pdf_size_mb:.1f} MB) está disponível no link abaixo:\n\n{pdf_url}\n\n💡 Você pode baixar e visualizar pelo link acima! 📱✨"
-                                    await asyncio.to_thread(whatsapp_send_text, from_e164, pdf_info_msg, "BOT")
-                                    await asyncio.sleep(2)
-                                except Exception as link_error:
-                                    logger.error(f"[WEBHOOK-{provider_name}] Erro ao enviar link do PDF: {str(link_error)}")
-                            else:
-                                try:
-                                    await asyncio.to_thread(whatsapp_send_media, from_e164, pdf_url, "document", "BOT")
-                                    await asyncio.sleep(3)
-                                except Exception as e:
-                                    logger.error(f"[WEBHOOK-{provider_name}] ❌ Erro ao enviar PDF: {str(e)}")
-                                    try:
-                                        pdf_info_msg = f"📄 O catálogo completo em PDF está disponível no link:\n{pdf_url}\n\nVocê pode baixar e visualizar pelo link acima! 📱✨"
-                                        await asyncio.to_thread(whatsapp_send_text, from_e164, pdf_info_msg, "BOT")
-                                        await asyncio.sleep(2)
-                                    except:
-                                        pass
-                        
-                        # Envia imagem
-                        if "image" in files and files.get("image"):
-                            from urllib.parse import quote
-                            
-                            img_filename = files['image']
-                            img_url = f"{public_url}/resources/{quote(img_filename)}"
-                            
+
+                    files = resolve_catalog_files(agent, normalized_catalog_name)
+                    if not files:
+                        continue
+
+                    # Rate-limit catálogo (Z-API): no máximo 1 envio por (phone, catalog_key) a cada 10 min
+                    if provider_name == "ZAPI":
+                        from .services.zapi_batcher import catalog_already_sent_recently, mark_catalog_sent
+                        if await catalog_already_sent_recently(from_e164, normalized_catalog_name):
+                            logger.info(f"[WEBHOOK-ZAPI] Catálogo {normalized_catalog_name} já enviado recentemente para {from_e164}, pulando")
+                            catalogs_sent = True
+                            continue
+
+                    # Envia PDF
+                    if "pdf" in files:
+                        from urllib.parse import quote
+                        from pathlib import Path
+
+                        pdf_filename = files['pdf']
+                        pdf_url = f"{public_url}/resources/{quote(pdf_filename)}"
+                        resources_dir = Path(__file__).parent / "resources" / "catalogos"
+                        pdf_path = resources_dir / pdf_filename
+                        pdf_size_mb = 0
+                        if pdf_path.exists():
+                            pdf_size_mb = pdf_path.stat().st_size / (1024 * 1024)
+                        if pdf_size_mb > 15:
+                            logger.warning(f"[WEBHOOK-{provider_name}] ⚠️ PDF muito grande ({pdf_size_mb:.2f} MB). Enviando link.")
                             try:
-                                await asyncio.to_thread(whatsapp_send_media, from_e164, img_url, "image", "BOT")
+                                pdf_info_msg = f"📄 O catálogo completo em PDF ({pdf_size_mb:.1f} MB) está disponível no link abaixo:\n\n{pdf_url}\n\n💡 Você pode baixar e visualizar pelo link acima! 📱✨"
+                                await _send_text_via_provider(provider_name, from_e164, pdf_info_msg)
+                                await asyncio.sleep(2)
+                            except Exception as link_error:
+                                logger.error(f"[WEBHOOK-{provider_name}] Erro ao enviar link do PDF: {str(link_error)}")
+                        else:
+                            try:
+                                await _send_media_via_provider(provider_name, from_e164, pdf_url, "document", files.get("pdf"))
+                                await asyncio.sleep(3)
                             except Exception as e:
-                                logger.error(f"[WEBHOOK-{provider_name}] ❌ Erro ao enviar imagem: {str(e)}")
-                        
-                        if provider_name == "ZAPI":
-                            await mark_catalog_sent(from_e164, normalized_catalog_name)
-                    
+                                logger.error(f"[WEBHOOK-{provider_name}] ❌ Erro ao enviar PDF: {str(e)}")
+                                try:
+                                    pdf_info_msg = f"📄 O catálogo completo em PDF está disponível no link:\n{pdf_url}\n\nVocê pode baixar e visualizar pelo link acima! 📱✨"
+                                    await _send_text_via_provider(provider_name, from_e164, pdf_info_msg)
+                                    await asyncio.sleep(2)
+                                except:
+                                    pass
+
+                    # Envia imagem
+                    if "image" in files and files.get("image"):
+                        from urllib.parse import quote
+                        img_filename = files['image']
+                        img_url = f"{public_url}/resources/{quote(img_filename)}"
+                        try:
+                            await _send_media_via_provider(provider_name, from_e164, img_url, "image", files.get("image"))
+                        except Exception as e:
+                            logger.error(f"[WEBHOOK-{provider_name}] ❌ Erro ao enviar imagem: {str(e)}")
+
+                    if provider_name == "ZAPI":
+                        from .services.zapi_batcher import mark_catalog_sent
+                        await mark_catalog_sent(from_e164, normalized_catalog_name)
+
                     catalogs_sent = True
                 except Exception as e:
                     logger.error(f"[WEBHOOK-{provider_name}] Erro ao enviar catálogo {catalog_name}: {str(e)}")
@@ -1894,7 +2908,7 @@ async def _process_incoming_whatsapp_message(
                 phone_to_send = "+" + phone_to_send.lstrip("+")
             try:
                 msg_takeover = "Um atendente está assumindo esta conversa. Em instantes você será atendido. 😊"
-                await asyncio.to_thread(whatsapp_send_text, phone_to_send, msg_takeover, "BOT")
+                await _send_text_via_provider(provider_name, phone_to_send, msg_takeover)
                 logger.info("[SEND] done to=%s (takeover aviso)", phone_to_send)
             except Exception as send_err:
                 logger.warning("[WEBHOOK-%s] Falha ao enviar aviso de takeover: %s", provider_name, send_err)
@@ -1938,7 +2952,7 @@ async def _process_incoming_whatsapp_message(
         logger.info("[SEND] start to=%s reply_len=%d", phone_to_send, len((reply or "")))
         logger.info(f"[WEBHOOK-{provider_name}] Sending reply to {phone_to_send}: {reply[:50]}...")
         await asyncio.wait_for(
-            asyncio.to_thread(whatsapp_send_text, phone_to_send, reply, "BOT"),
+            _send_text_via_provider(provider_name, phone_to_send, reply),
             timeout=15.0,
         )
         logger.info("[SEND] done to=%s", phone_to_send)
@@ -1948,7 +2962,7 @@ async def _process_incoming_whatsapp_message(
         logger.error(f"[WEBHOOK-{provider_name}] ❌ Timeout enviando resposta")
         try:
             error_msg = "Desculpe, houve um problema técnico. Nossa equipe foi notificada."
-            await asyncio.to_thread(whatsapp_send_text, phone_to_send, error_msg, "BOT")
+            await _send_text_via_provider(provider_name, phone_to_send, error_msg)
             logger.info("[SEND] done to=%s (fallback)", phone_to_send)
         except Exception as send_fail:
             logger.error(f"[WEBHOOK-{provider_name}] Failed to send error message too: %s", send_fail)
@@ -1957,7 +2971,7 @@ async def _process_incoming_whatsapp_message(
         logger.error(f"[WEBHOOK-{provider_name}] ❌ Error sending reply: {str(e)}", exc_info=True)
         try:
             error_msg = "Desculpe, houve um problema técnico. Nossa equipe foi notificada."
-            await asyncio.to_thread(whatsapp_send_text, phone_to_send, error_msg, "BOT")
+            await _send_text_via_provider(provider_name, phone_to_send, error_msg)
             logger.info("[SEND] done to=%s (fallback)", phone_to_send)
         except Exception as send_fail:
             logger.error(f"[WEBHOOK-{provider_name}] Failed to send error message too: %s", send_fail)
@@ -1982,185 +2996,62 @@ def meta_verify(
             return hub_challenge or "OK"
     raise HTTPException(403, "Invalid verify token")
 
+def _parse_meta_webhook_payload(data: dict) -> tuple:
+    """
+    Extrai do payload Meta: from_e164, body_text, profile_name, to_e164 (negócio), medias.
+    value.metadata.display_phone_number = número do negócio (para resolver agent).
+    messages[0]: text.body ou caption em imagem/documento/áudio. Mídia sem URL baixável aqui = [].
+    """
+    value = data["entry"][0]["changes"][0]["value"]
+    messages = value.get("messages", [])
+    if not messages:
+        return None
+    msg = messages[0]
+    from_ = msg.get("from")
+    if not from_:
+        return None
+    from_e164 = _normalize_phone(str(from_))
+    text_in = (msg.get("text") or {}).get("body", "") or ""
+    if not text_in and msg.get("caption"):
+        text_in = msg.get("caption", "") or ""
+    profile_name = None
+    for c in value.get("contacts", []) or []:
+        profile_name = (c.get("profile") or {}).get("name") or c.get("name")
+        if profile_name:
+            break
+    to_e164 = None
+    meta = value.get("metadata") or {}
+    if meta.get("display_phone_number"):
+        to_e164 = _normalize_phone(meta["display_phone_number"])
+    return (from_e164, text_in, profile_name, to_e164, [])
+
+
 @app.post("/webhooks/meta")
 async def meta_webhook(req: Request, db: Session = Depends(get_db)):
-    data = await req.json()
+    logger = logging.getLogger(__name__)
     try:
-        value = data["entry"][0]["changes"][0]["value"]
-        messages = value.get("messages", [])
-        if not messages:
-            return {"status": "ignored"}
-        
-        changes = messages[0]
-        from_ = changes["from"]  # wa_id
-        text_in = (changes.get("text", {}) or {}).get("body", "") or ""
-        
-        # Tenta capturar o nome do perfil do WhatsApp
-        profile_name = None
-        contacts = value.get("contacts", [])
-        if contacts:
-            # O primeiro contato geralmente é o remetente
-            contact_info = contacts[0]
-            profile_name = contact_info.get("profile", {}).get("name") or contact_info.get("name")
+        data = await req.json()
     except Exception:
+        return {"status": "error", "message": "Invalid JSON"}
+    try:
+        parsed = _parse_meta_webhook_payload(data)
+        if not parsed:
+            return {"status": "ignored"}
+        from_e164, body_text, profile_name, to_e164, medias = parsed
+    except (KeyError, TypeError, IndexError) as e:
+        logger.warning("[WEBHOOK-META] Payload inválido ou sem mensagem: %s", e)
         return {"status": "ignored"}
 
-    owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
-    owner = db.query(User).filter(User.email == owner_email).first()
-    if not owner:
-        owner = User(email=owner_email, password_hash=hash_password("Admin"))
-        db.add(owner)
-        db.commit()
-        db.refresh(owner)
-
-    # Normaliza o número do Meta também
-    from_ = _normalize_phone(from_)
-    
-    # ⚠️ BLOQUEIO ABSOLUTO: Verifica blocklist ANTES de qualquer processamento
-    is_blocked = is_blocked_number(from_)
-    logger = logging.getLogger(__name__)
-    logger.info(f"[WEBHOOK-META] 🔍 Blocklist check: number={from_}, is_blocked={is_blocked}")
-    if is_blocked:
-        logger.info(f"[META][BLOCKED] Ignorado | from={from_} | reason=blocklist")
-        return {"status": "ignored", "reason": "blocked_number"}
-    
-    # Busca thread existente - normaliza o número do banco também para comparação
-    t = (
-        db.query(Thread)
-        .filter(Thread.user_id == owner.id, Thread.external_user_phone == from_)
-        .order_by(Thread.id.desc())
-        .first()
+    return await _process_incoming_whatsapp_message(
+        provider_name="META",
+        from_e164=from_e164,
+        body_text=body_text,
+        medias=medias,
+        profile_name=profile_name,
+        db=db,
+        logger=logger,
+        to_e164=to_e164,
     )
-    
-    # Se não encontrou, tenta buscar normalizando os números do banco
-    if not t:
-        all_threads = (
-            db.query(Thread)
-            .filter(Thread.user_id == owner.id)
-            .all()
-        )
-        for thread in all_threads:
-            if thread.external_user_phone and _normalize_phone(thread.external_user_phone) == from_:
-                t = thread
-                # Atualiza o número no banco para o formato normalizado
-                if thread.external_user_phone != from_:
-                    thread.external_user_phone = from_
-                    db.commit()
-                    db.refresh(thread)
-                break
-    
-    # Prepara o metadata com o nome do perfil se disponível
-    meta_data = {}
-    if profile_name:
-        meta_data["name"] = profile_name
-        meta_data["profile_name"] = profile_name
-    if from_:
-        meta_data["wa_id"] = from_
-    
-    if not t:
-        # Usa o nome do perfil se disponível, senão usa o padrão
-        title = profile_name if profile_name else f"WhatsApp {from_[-4:]}"
-        t = Thread(
-            user_id=owner.id, 
-            title=title, 
-            external_user_phone=from_,
-            meta=meta_data if meta_data else None
-        )
-        db.add(t)
-        db.commit()
-        db.refresh(t)
-    else:
-        # Atualiza o metadata e título se tiver nome do perfil
-        if profile_name:
-            import json
-            current_meta = {}
-            if t.meta:
-                if isinstance(t.meta, dict):
-                    current_meta = t.meta.copy()
-                elif isinstance(t.meta, str):
-                    try:
-                        current_meta = json.loads(t.meta)
-                    except:
-                        pass
-            
-            current_meta.update(meta_data)
-            t.meta = current_meta
-            
-            # Atualiza o título se ainda for genérico
-            if t.title.startswith("WhatsApp"):
-                t.title = profile_name
-            
-            db.commit()
-            db.refresh(t)
-    
-    # Atualiza ou cria o contato com o nome do perfil
-    from .models import Contact
-    contact = db.query(Contact).filter(Contact.thread_id == t.id).first()
-    if contact:
-        if profile_name and (not contact.name or contact.name.startswith("WhatsApp") or contact.name.startswith("Contato ")):
-            contact.name = profile_name
-            db.commit()
-    elif profile_name:
-        # Cria o contato com o nome do perfil
-        contact = Contact(
-            thread_id=t.id,
-            user_id=owner.id,
-            phone=from_,
-            name=profile_name,
-        )
-        db.add(contact)
-        db.commit()
-
-    m_user = Message(thread_id=t.id, role="user", content=text_in)
-    db.add(m_user)
-    db.commit()
-    db.refresh(m_user)
-
-    await _broadcast(
-        t.id,
-        {"type": "message.created", "message": {"id": m_user.id, "role": "user", "content": text_in}},
-    )
-
-    if getattr(t, "human_takeover", False):
-        return {"status": "ok", "skipped_llm": True}
-
-    hist = [
-        {"role": m.role, "content": m.content}
-        for m in db.query(Message).filter(Message.thread_id == t.id).order_by(Message.id.asc()).all()
-    ]
-
-    await _broadcast(t.id, {"type": "assistant.typing.start"})
-    reply = await run_llm(text_in, thread_history=hist, takeover=False)
-    await _broadcast(t.id, {"type": "assistant.typing.stop"})
-
-    # 🔒 VERIFICAÇÃO FINAL: Revalida takeover antes de enviar resposta
-    db.refresh(t)  # Atualiza o objeto do banco para pegar o estado mais recente
-    if getattr(t, "human_takeover", False):
-        logger = logging.getLogger(__name__)
-        logger.info(f"[WEBHOOK-META] ⚠️ Thread {t.id} takeover ativado durante processamento, cancelando envio")
-        return {"status": "ok", "skipped_llm": True, "reason": "takeover_activated_during_processing"}
-
-    m_assist = Message(thread_id=t.id, role="assistant", content=reply)
-    db.add(m_assist)
-    db.commit()
-    db.refresh(m_assist)
-
-    await _broadcast(
-        t.id,
-        {
-            "type": "message.created",
-            "message": {
-                "id": m_assist.id,
-                "role": "assistant",
-                "content": reply,
-                "created_at": m_assist.created_at.isoformat() if m_assist.created_at else None,
-                "is_human": getattr(m_assist, "is_human", False),
-            },
-        },
-    )
-
-    await meta_provider.send_text(from_, reply)
-    return {"status": "ok"}
 
 # -----------------------------
 # Webhooks WhatsApp - Twilio
@@ -2255,57 +3146,34 @@ def _load_blocklist(force_reload: bool = False):
     else:
         logger.warning(f"[BLOCKLIST] ⚠️ Blocklist está vazia após processamento!")
 
-def is_blocked_number(from_e164: str) -> bool:
+def is_blocked_number(from_e164: str, blocklist_override: Optional[Set[str]] = None) -> bool:
     """
     Verifica se um número está na blocklist.
-    
-    Args:
-        from_e164: Número no formato E.164 (ex: "+5537991180401")
-    
-    Returns:
-        True se o número estiver bloqueado, False caso contrário
+    blocklist_override: se fornecido, usa este set em vez da blocklist global (ex.: agent.settings).
     """
     logger = logging.getLogger("uvicorn.error")
-    
-    # Recarrega a blocklist se não foi carregada ainda
-    if not _BLOCKLIST_LOADED or not _BLOCKLIST_SET:
-        logger.warning(f"[BLOCKLIST] Blocklist não carregada ou vazia, recarregando...")
-        _load_blocklist(force_reload=True)
-    
+    block_set = blocklist_override if blocklist_override is not None else None
+    if block_set is None:
+        if not _BLOCKLIST_LOADED or not _BLOCKLIST_SET:
+            _load_blocklist(force_reload=True)
+        block_set = _BLOCKLIST_SET
+
     if not from_e164:
         logger.warning(f"[BLOCKLIST] Número vazio recebido para verificação")
         return False
-    
-    # Normaliza o número para garantir formato consistente
     try:
         normalized = _normalize_phone(from_e164)
     except Exception as e:
         logger.error(f"[BLOCKLIST] ❌ Erro ao normalizar número '{from_e164}': {e}")
         return False
-    
     if not normalized:
         logger.warning(f"[BLOCKLIST] Número '{from_e164}' não pôde ser normalizado")
         return False
+    is_blocked = normalized in block_set
     
-    # Debug: log da verificação
-    is_blocked = normalized in _BLOCKLIST_SET
-    
-    # Log detalhado para debug
     logger.info(f"[BLOCKLIST] Verificando número: original='{from_e164}' -> normalizado='{normalized}' -> bloqueado={is_blocked}")
-    logger.info(f"[BLOCKLIST] Tamanho da blocklist: {len(_BLOCKLIST_SET)} números")
-    
     if is_blocked:
         logger.warning(f"[BLOCKLIST] 🚫 NÚMERO BLOQUEADO: {normalized}")
-    else:
-        # Verifica se há números similares na blocklist (para debug)
-        similar = [b for b in _BLOCKLIST_SET if normalized[-8:] == b[-8:]]  # últimos 8 dígitos
-        if similar:
-            logger.warning(f"[BLOCKLIST] ⚠️ Número {normalized} não bloqueado, mas há similar na blocklist: {similar}")
-        # Log alguns números da blocklist para comparação (apenas em modo debug)
-        if _BLOCKLIST_SET and logger.isEnabledFor(logging.DEBUG):
-            sample = list(_BLOCKLIST_SET)[:5]
-            logger.debug(f"[BLOCKLIST] Exemplo de números na blocklist: {sample}")
-    
     return is_blocked
 
 
@@ -2327,13 +3195,16 @@ def _load_no_automation(force_reload: bool = False):
         )
 
 
-def is_no_automation_number(from_e164: str) -> bool:
-    """True se o número deve ir direto para humano (sem IA, sem catálogo)."""
+def is_no_automation_number(from_e164: str, no_automation_override: Optional[Set[str]] = None) -> bool:
+    """True se o número deve ir direto para humano (sem IA, sem catálogo). no_automation_override: set por agente (ex. agent.settings)."""
     if not from_e164:
         return False
-    if not _NO_AUTOMATION_LOADED:
-        _load_no_automation()
-    return _normalize_phone(from_e164) in _NO_AUTOMATION_SET
+    use_set = no_automation_override
+    if use_set is None:
+        if not _NO_AUTOMATION_LOADED:
+            _load_no_automation()
+        use_set = _NO_AUTOMATION_SET
+    return _normalize_phone(from_e164) in use_set
 
 
 def _user_mentions_wedding(content: str) -> bool:
@@ -2614,7 +3485,9 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
                 "mime_type": content_type
             })
         
-        # Chama função reutilizável
+        # Número do negócio que recebeu (To) para resolver Agent
+        to_raw = str(form.get("To", "") or "")
+        to_e164 = _normalize_phone(to_raw) if to_raw else None
         return await _process_incoming_whatsapp_message(
             provider_name="TWILIO",
             from_e164=from_,
@@ -2622,7 +3495,8 @@ async def twilio_webhook(req: Request, db: Session = Depends(get_db)):
             medias=medias,
             profile_name=profile_name,
             db=db,
-            logger=logger
+            logger=logger,
+            to_e164=to_e164,
         )
         
     except Exception as e:
@@ -2656,7 +3530,8 @@ async def _zapi_flush_callback(from_e164: str, body_text: str, medias: list, pro
     try:
         await asyncio.wait_for(
             _process_incoming_whatsapp_message(
-                "ZAPI", from_e164, body_text, medias, profile_name, db, _logger
+                "ZAPI", from_e164, body_text, medias, profile_name, db, _logger,
+                zapi_instance_id=os.getenv("ZAPI_INSTANCE_ID"),
             ),
             timeout=45.0,
         )
@@ -2705,6 +3580,20 @@ def _get_zapi_batcher():
 async def zapi_webhook_status():
     """Z-API envia status (entregue/lido etc.) aqui; aceitar para evitar 404 nos logs."""
     return {"ok": True}
+
+
+@app.post("/webhooks/stripe")
+async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
+    """Webhook Stripe: sincroniza assinatura com TenantBilling e TenantPlan."""
+    from app.routers.billing import handle_stripe_webhook
+    body = await request.body()
+    sig = request.headers.get("stripe-signature")
+    try:
+        handle_stripe_webhook(body, sig, db)
+    except HTTPException:
+        raise
+    return {"received": True}
+
 
 _INBOUND_LOG_MAX = 3000  # truncar payload para não vazar tokens
 
@@ -2785,40 +3674,53 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
                 logger.info(f"[WEBHOOK-ZAPI] fromMe DUP fingerprint={fp[:80]}...")
                 return {"ok": True, "ignored": "duplicate"}
             await mark_event_processed(fp)
-            # Resolver thread
-            owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
-            owner = db.query(User).filter(User.email == owner_email).first()
-            if not owner:
-                owner = User(email=owner_email, password_hash=hash_password("Admin"))
-                db.add(owner)
-                db.commit()
-                db.refresh(owner)
-            t = (
-                db.query(Thread)
-                .filter(Thread.user_id == owner.id, Thread.external_user_phone == client_e164)
-                .order_by(Thread.id.desc())
-                .first()
-            )
-            if not t:
-                all_threads = (
+            # Resolver agent/tenant (Z-API: instance do env)
+            try:
+                agent, tenant = resolve_agent_from_webhook(db, zapi_instance_id=os.getenv("ZAPI_INSTANCE_ID"))
+            except RuntimeError:
+                owner_email = os.getenv("INBOX_OWNER_EMAIL", "Admin")
+                owner = db.query(User).filter(User.email == owner_email).first()
+                if not owner:
+                    owner = User(email=owner_email, password_hash=hash_password("Admin"))
+                    db.add(owner)
+                    db.commit()
+                    db.refresh(owner)
+                t = db.query(Thread).filter(Thread.user_id == owner.id, Thread.external_user_phone == client_e164).order_by(Thread.id.desc()).first()
+                if not t:
+                    t = Thread(user_id=owner.id, title=f"WhatsApp {client_e164[-4:]}", external_user_phone=client_e164, meta={"wa_id": client_e164, "phone": client_e164})
+                    db.add(t)
+                    db.commit()
+                    db.refresh(t)
+            else:
+                owner = agent.owner
+                if not owner:
+                    owner = db.query(User).filter(User.email == os.getenv("INBOX_OWNER_EMAIL", "Admin")).first() or db.query(User).first()
+                t = (
                     db.query(Thread)
-                    .filter(Thread.user_id == owner.id, Thread.external_user_phone.isnot(None))
-                    .all()
+                    .filter(Thread.tenant_id == tenant.id, Thread.external_user_phone == client_e164)
+                    .order_by(Thread.id.desc())
+                    .first()
                 )
-                for thread in all_threads:
-                    if thread.external_user_phone and _normalize_phone(thread.external_user_phone) == client_e164:
-                        t = thread
-                        break
-            if not t:
-                t = Thread(
-                    user_id=owner.id,
-                    title=f"WhatsApp {client_e164[-4:]}",
-                    external_user_phone=client_e164,
-                    meta={"wa_id": client_e164, "phone": client_e164},
-                )
-                db.add(t)
-                db.commit()
-                db.refresh(t)
+                if not t:
+                    all_t = db.query(Thread).filter(Thread.tenant_id == tenant.id, Thread.external_user_phone.isnot(None)).all()
+                    for th in all_t:
+                        if th.external_user_phone and _normalize_phone(th.external_user_phone) == client_e164:
+                            t = th
+                            break
+                if not t:
+                    t = Thread(
+                        user_id=owner.id if owner else None,
+                        tenant_id=tenant.id,
+                        agent_id=agent.id,
+                        title=f"WhatsApp {client_e164[-4:]}",
+                        external_user_phone=client_e164,
+                        meta={"wa_id": client_e164, "phone": client_e164},
+                    )
+                    if owner:
+                        t.user_id = owner.id
+                    db.add(t)
+                    db.commit()
+                    db.refresh(t)
             # human_takeover = true + timestamps para auto-resume
             now_utc = datetime.now(timezone.utc)
             t.human_takeover = True
@@ -2943,7 +3845,7 @@ async def zapi_webhook(req: Request, db: Session = Depends(get_db)):
         return {"status": "error", "message": str(e)}
 
 @app.get("/debug/zapi-webhook-test")
-async def zapi_webhook_test():
+async def zapi_webhook_test(_: None = Depends(require_debug_env)):
     """Endpoint de teste para verificar se o webhook Z-API está acessível"""
     import os
     from .providers import get_active_provider
@@ -2968,15 +3870,37 @@ async def zapi_webhook_test():
 # -----------------------------
 from datetime import timezone, datetime
 
-@app.get("/stats")
-def stats(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # Total de threads (todas, compartilhadas)
-    threads_count = (
-        db.query(func.count(Thread.id))
-        .scalar()
-    ) or 0
+def _stats_thread_scope(query, user: User):
+    """Aplica filtro de escopo (tenant ou user) a uma query que já faz join com Thread."""
+    if getattr(user, "tenant_id", None) is not None:
+        return query.filter(Thread.tenant_id == user.tenant_id)
+    return query.filter(Thread.user_id == user.id)
 
-    # Contagem de mensagens por role (todas)
+
+def _is_sqlite_session(db: Session) -> bool:
+    """True se o banco for SQLite (para usar funções compatíveis em /stats)."""
+    try:
+        return (db.get_bind().dialect.name if hasattr(db.get_bind(), "dialect") else "") == "sqlite"
+    except Exception:
+        return False
+
+
+@app.get("/stats")
+def stats(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("stats")),
+):
+    is_sqlite = _is_sqlite_session(db)
+    # Total de threads (escopo: tenant ou user)
+    q_t = db.query(func.count(Thread.id))
+    if getattr(user, "tenant_id", None) is not None:
+        q_t = q_t.filter(Thread.tenant_id == user.tenant_id)
+    else:
+        q_t = q_t.filter(Thread.user_id == user.id)
+    threads_count = (q_t.scalar()) or 0
+
+    # Contagem de mensagens por role (escopo: tenant ou user)
     q_msgs = (
         db.query(
             func.sum(case((Message.role == "user", 1), else_=0)),
@@ -2985,33 +3909,35 @@ def stats(user: User = Depends(get_current_user), db: Session = Depends(get_db))
         )
         .join(Thread, Thread.id == Message.thread_id)
     )
+    q_msgs = _stats_thread_scope(q_msgs, user)
     user_msgs, assistant_msgs, total_msgs = q_msgs.one() if q_msgs else (0, 0, 0)
     user_msgs = int(user_msgs or 0)
     assistant_msgs = int(assistant_msgs or 0)
     total_msgs = int(total_msgs or 0)
 
-    # Última atividade real (todas)
-    last_msg = (
+    # Última atividade real (escopo: tenant ou user)
+    q_last = (
         db.query(Message.created_at)
         .join(Thread, Thread.id == Message.thread_id)
         .order_by(Message.id.desc())
-        .first()
     )
+    q_last = _stats_thread_scope(q_last, user)
+    last_msg = q_last.first()
     last_activity = last_msg[0] if last_msg else None
 
     # ------- Mensagens por dia (reais) -------
-    # agrupa created_at por dia, separando user x assistant (todas)
+    day_expr = func.date(Message.created_at) if is_sqlite else func.date_trunc("day", Message.created_at)
     rows_day = (
         db.query(
-            func.date_trunc("day", Message.created_at).label("day"),
+            day_expr.label("day"),
             func.sum(case((Message.role == "user", 1), else_=0)).label("user"),
             func.sum(case((Message.role == "assistant", 1), else_=0)).label("assistant"),
         )
         .join(Thread, Thread.id == Message.thread_id)
-        .group_by(func.date_trunc("day", Message.created_at))
-        .order_by(func.date_trunc("day", Message.created_at).asc())
-        .all()
+        .group_by(day_expr)
+        .order_by(day_expr.asc())
     )
+    rows_day = _stats_thread_scope(rows_day, user).all()
     messages_by_day = []
     for r in rows_day:
         day = r[0]
@@ -3027,14 +3953,12 @@ def stats(user: User = Depends(get_current_user), db: Session = Depends(get_db))
         })
 
     # ------- Tempo médio de resposta da IA (em ms) -------
-    # percorre mensagens por thread e mede delta entre a última user e a próxima assistant
-    # Obs.: isso é O(n) em cima do histórico do usuário.
-    msgs_all = (
+    q_msgs_all = (
         db.query(Message.thread_id, Message.role, Message.created_at)
         .join(Thread, Thread.id == Message.thread_id)
         .order_by(Message.thread_id.asc(), Message.id.asc())
-        .all()
     )
+    msgs_all = _stats_thread_scope(q_msgs_all, user).all()
     last_user_ts_by_thread: dict[int, datetime] = {}
     deltas_ms: list[int] = []
     for thread_id, role, created_at in msgs_all:
@@ -3051,14 +3975,12 @@ def stats(user: User = Depends(get_current_user), db: Session = Depends(get_db))
     avg_assistant_response_ms = int(sum(deltas_ms) / len(deltas_ms)) if deltas_ms else None
 
     # ------- Distribuição de leads por temperatura -------
-    lead_levels = (
-        db.query(
-            Thread.lead_level,
-            func.count(Thread.id).label("count")
-        )
-        .group_by(Thread.lead_level)
-        .all()
-    )
+    q_lead = db.query(Thread.lead_level, func.count(Thread.id).label("count")).group_by(Thread.lead_level)
+    if getattr(user, "tenant_id", None) is not None:
+        q_lead = q_lead.filter(Thread.tenant_id == user.tenant_id)
+    else:
+        q_lead = q_lead.filter(Thread.user_id == user.id)
+    lead_levels = q_lead.all()
     lead_distribution = {"quente": 0, "morno": 0, "frio": 0, "desconhecido": 0}
     for level, count in lead_levels:
         if level in lead_distribution:
@@ -3072,35 +3994,41 @@ def stats(user: User = Depends(get_current_user), db: Session = Depends(get_db))
         lead_distribution["desconhecido"] = threads_count - sum([lead_distribution["quente"], lead_distribution["morno"], lead_distribution["frio"]])
 
     # ------- Mensagens por hora do dia (0-23) -------
-    rows_hour = (
+    hour_expr = func.strftime("%H", Message.created_at) if is_sqlite else func.extract("hour", Message.created_at)
+    q_hour = (
         db.query(
-            func.extract("hour", Message.created_at).label("hour"),
+            hour_expr.label("hour"),
             func.count(Message.id).label("count")
         )
         .join(Thread, Thread.id == Message.thread_id)
-        .group_by(func.extract("hour", Message.created_at))
-        .order_by(func.extract("hour", Message.created_at).asc())
-        .all()
+        .group_by(hour_expr)
+        .order_by(hour_expr.asc())
     )
+    rows_hour = _stats_thread_scope(q_hour, user).all()
     messages_by_hour = [0] * 24
     for hour, count in rows_hour:
-        h = int(hour or 0)
+        h = int(hour or 0)  # SQLite retorna str "00"-"23", PostgreSQL retorna int
         if 0 <= h < 24:
             messages_by_hour[h] = int(count or 0)
 
     # ------- Threads criadas por dia (últimos 30 dias) -------
     from datetime import timedelta
     thirty_days_ago = datetime.now() - timedelta(days=30)
-    threads_by_day = (
+    day_expr_t = func.date(Thread.created_at) if is_sqlite else func.date_trunc("day", Thread.created_at)
+    q_tbd = (
         db.query(
-            func.date_trunc("day", Thread.created_at).label("day"),
+            day_expr_t.label("day"),
             func.count(Thread.id).label("count")
         )
         .filter(Thread.created_at >= thirty_days_ago)
-        .group_by(func.date_trunc("day", Thread.created_at))
-        .order_by(func.date_trunc("day", Thread.created_at).asc())
-        .all()
+        .group_by(day_expr_t)
+        .order_by(day_expr_t.asc())
     )
+    if getattr(user, "tenant_id", None) is not None:
+        q_tbd = q_tbd.filter(Thread.tenant_id == user.tenant_id)
+    else:
+        q_tbd = q_tbd.filter(Thread.user_id == user.id)
+    threads_by_day = q_tbd.all()
     threads_growth = []
     for r in threads_by_day:
         day = r[0]
@@ -3114,14 +4042,12 @@ def stats(user: User = Depends(get_current_user), db: Session = Depends(get_db))
         })
 
     # ------- Distribuição por origem -------
-    origins = (
-        db.query(
-            Thread.origin,
-            func.count(Thread.id).label("count")
-        )
-        .group_by(Thread.origin)
-        .all()
-    )
+    q_orig = db.query(Thread.origin, func.count(Thread.id).label("count")).group_by(Thread.origin)
+    if getattr(user, "tenant_id", None) is not None:
+        q_orig = q_orig.filter(Thread.tenant_id == user.tenant_id)
+    else:
+        q_orig = q_orig.filter(Thread.user_id == user.id)
+    origins = q_orig.all()
     origin_distribution = []
     for origin, count in origins:
         origin_name = origin or "sem_origem"
@@ -3131,11 +4057,13 @@ def stats(user: User = Depends(get_current_user), db: Session = Depends(get_db))
         })
 
     # ------- Taxa de resposta (threads com pelo menos 1 resposta do assistente) -------
-    threads_with_response = (
+    q_resp = (
         db.query(func.count(func.distinct(Message.thread_id)))
+        .join(Thread, Thread.id == Message.thread_id)
         .filter(Message.role == "assistant")
-        .scalar()
-    ) or 0
+    )
+    q_resp = _stats_thread_scope(q_resp, user)
+    threads_with_response = (q_resp.scalar()) or 0
     response_rate = (threads_with_response / threads_count * 100) if threads_count > 0 else 0
 
     return {
@@ -3172,9 +4100,14 @@ async def ws_thread(
     db = SessionLocal()
     try:
         user = _user_from_query_token(db, token)
-        # Verify thread belongs to user
-        t = db.get(Thread, int(thread_id))
-        if not t:
+        try:
+            check_feature(user, db, "chat")
+        except HTTPException:
+            await websocket.close(code=1008, reason="Feature disabled for this tenant")
+            return
+        try:
+            _get_tenant_thread_or_404(db, int(thread_id), user)
+        except HTTPException:
             await websocket.close(code=1008, reason="Thread not found")
             return
     except Exception:

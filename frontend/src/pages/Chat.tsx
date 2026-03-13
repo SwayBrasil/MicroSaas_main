@@ -7,9 +7,10 @@ import {
   deleteThread,
   setTakeover,
   postHumanReply,
+  sseUrlForThread,
   type Thread,
   type Message,
-} from "../api";
+} from "../lib/api";
 import { useLeadScore, getOverrideLevel, setOverrideLevel, type LeadLevel } from "../hooks/useLeadScore";
 import { computeLeadScoreFromMessages, levelFromScore } from "../utils/leadScore";
 import type { UIMessage } from "../types/lead";
@@ -29,13 +30,6 @@ function formatTimeShort(iso?: string | null) {
   const today = new Date();
   const sameDay = d.toDateString() === today.toDateString();
   return sameDay ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : d.toLocaleDateString();
-}
-
-/** SSE helper (mantido caso volte ao SSE depois) */
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
-function sseUrlForThread(threadId: number | string) {
-  const token = localStorage.getItem("token") || "";
-  return `${API_BASE}/threads/${threadId}/stream?token=${encodeURIComponent(token)}`;
 }
 
 /* ==== Lead Tagging ====================================================== */

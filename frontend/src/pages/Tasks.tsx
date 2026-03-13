@@ -1,6 +1,6 @@
 // src/pages/Tasks.tsx
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { listTasks, createTask, updateTask, deleteTask, type Task } from "../api";
+import { listTasks, createTask, updateTask, deleteTask, type Task } from "../lib/api";
 
 /** Utils */
 const pad2 = (n: number) => (n < 10 ? `0${n}` : `${n}`);
@@ -60,6 +60,7 @@ export default function Tasks() {
   const [editingId, setEditingId] = useState<string | number | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [editNotes, setEditNotes] = useState("");
+  const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -105,9 +106,12 @@ export default function Tasks() {
     try {
       const saved = await createTask({ title: t, due_date: due || null, notes: optimistic.notes });
       setTasks((prev) => [saved, ...prev.filter((x) => x.id !== optimistic.id)]);
+      setFeedback({ type: "success", message: "Tarefa criada." });
+      setTimeout(() => setFeedback(null), 3000);
     } catch {
       setTasks((prev) => prev.filter((x) => x.id !== optimistic.id));
-      alert("Falha ao criar tarefa.");
+      setFeedback({ type: "error", message: "Falha ao criar tarefa." });
+      setTimeout(() => setFeedback(null), 4000);
     }
   }
 
@@ -123,9 +127,12 @@ export default function Tasks() {
     setTasks((s) => s.map((x) => (x.id === t.id ? { ...x, status: next } : x)));
     try {
       await updateTask(t.id, { status: next });
+      setFeedback({ type: "success", message: next === "done" ? "Tarefa concluída." : "Tarefa reaberta." });
+      setTimeout(() => setFeedback(null), 3000);
     } catch {
       setTasks((s) => s.map((x) => (x.id === t.id ? { ...x, status: t.status } : x)));
-      alert("Falha ao atualizar tarefa.");
+      setFeedback({ type: "error", message: "Falha ao atualizar tarefa." });
+      setTimeout(() => setFeedback(null), 4000);
     }
   }
 
@@ -134,9 +141,12 @@ export default function Tasks() {
     setTasks((p) => p.filter((x) => x.id !== t.id));
     try {
       await deleteTask(t.id);
+      setFeedback({ type: "success", message: "Tarefa excluída." });
+      setTimeout(() => setFeedback(null), 3000);
     } catch {
       setTasks(prev);
-      alert("Falha ao excluir tarefa.");
+      setFeedback({ type: "error", message: "Falha ao excluir tarefa." });
+      setTimeout(() => setFeedback(null), 4000);
     }
   }
 
@@ -153,9 +163,12 @@ export default function Tasks() {
     setEditingId(null);
     try {
       await updateTask(t.id, next);
+      setFeedback({ type: "success", message: "Alterações salvas." });
+      setTimeout(() => setFeedback(null), 3000);
     } catch {
       setTasks((state) => state.map((x) => (x.id === t.id ? prev : x)));
-      alert("Falha ao salvar alterações.");
+      setFeedback({ type: "error", message: "Falha ao salvar alterações." });
+      setTimeout(() => setFeedback(null), 4000);
     }
   }
 
@@ -467,10 +480,31 @@ export default function Tasks() {
         }}
       >
         {loading && <div className="small">Carregando…</div>}
+        {feedback && (
+          <div
+            role="alert"
+            style={{
+              padding: "10px 14px",
+              borderRadius: 10,
+              fontSize: 13,
+              background: feedback.type === "success" ? "var(--primary-soft)" : "var(--danger-soft)",
+              color: feedback.type === "success" ? "var(--primary-color)" : "var(--danger)",
+              border: `1px solid ${feedback.type === "success" ? "var(--primary-color)" : "var(--danger)"}`,
+            }}
+          >
+            {feedback.message}
+          </div>
+        )}
         {!loading && filtered.length === 0 && (
-          <div className="card" style={{ padding: 16, textAlign: "center", color: "var(--muted)" }}>
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>Tudo certo por aqui ✨</div>
-            <div className="small">Sem tarefas para mostrar nesse filtro.</div>
+          <div className="card" style={{ padding: 20, textAlign: "center", color: "var(--muted)" }}>
+            <div style={{ fontWeight: 600, marginBottom: 6, color: "var(--text)" }}>
+              {filter === "all" ? "Nenhuma tarefa ainda." : "Nada neste filtro"}
+            </div>
+            <div className="small">
+              {filter === "all"
+                ? "Crie uma nova tarefa para começar."
+                : "Altere o filtro ou crie uma nova tarefa."}
+            </div>
           </div>
         )}
         {!loading && filtered.map((t) => <TaskItem key={t.id} t={t} />)}

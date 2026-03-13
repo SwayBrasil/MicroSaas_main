@@ -13,23 +13,72 @@ from app.schemas import (
     ContactNoteCreate, ContactNoteRead,
     ContactReminderCreate, ContactReminderRead
 )
-from app.auth import get_current_user
+from app.auth import get_current_user, require_feature
+from app.plans import check_tenant_limit_contacts
+from app.routers.billing import require_active_subscription
 
 router = APIRouter(prefix="/contacts", tags=["crm"])
 
 
-def _get_or_create_contact(thread_id: int, user_id: int, db: Session) -> Contact:
-    """Obtém ou cria um contato para a thread"""
+def _get_owned_thread_or_404(db: Session, thread_id: int, user_id: int) -> Thread:
+    """Retorna a thread se existir e pertencer ao usuário; senão levanta 404."""
+    thread = db.get(Thread, thread_id)
+    if not thread or thread.user_id != user_id:
+        raise HTTPException(404, "Thread not found")
+    return thread
+
+
+def _get_tenant_thread_or_404(db: Session, thread_id: int, user: User) -> Thread:
+    """Retorna a thread se existir e pertencer ao escopo do usuário (tenant ou user)."""
+    thread = db.get(Thread, thread_id)
+    if not thread:
+        raise HTTPException(404, "Thread not found")
+    if getattr(user, "tenant_id", None) is not None:
+        if thread.tenant_id != user.tenant_id:
+            raise HTTPException(404, "Thread not found")
+    else:
+        if thread.user_id != user.id:
+            raise HTTPException(404, "Thread not found")
+    return thread
+
+
+def _get_owned_contact_or_404(db: Session, contact_id: int, user_id: int) -> Contact:
+    """Retorna o contato se existir e a thread pertencer ao usuário; senão levanta 404."""
+    contact = db.get(Contact, contact_id)
+    if not contact:
+        raise HTTPException(404, "Contact not found")
+    thread = db.get(Thread, contact.thread_id)
+    if not thread or thread.user_id != user_id:
+        raise HTTPException(404, "Contact not found")
+    return contact
+
+
+def _get_tenant_contact_or_404(db: Session, contact_id: int, user: User) -> Contact:
+    """Retorna o contato se existir e a thread pertencer ao escopo do usuário (tenant ou user)."""
+    contact = db.get(Contact, contact_id)
+    if not contact:
+        raise HTTPException(404, "Contact not found")
+    thread = db.get(Thread, contact.thread_id)
+    if not thread:
+        raise HTTPException(404, "Contact not found")
+    if getattr(user, "tenant_id", None) is not None:
+        if thread.tenant_id != user.tenant_id:
+            raise HTTPException(404, "Contact not found")
+    else:
+        if thread.user_id != user.id:
+            raise HTTPException(404, "Contact not found")
+    return contact
+
+
+def _get_or_create_contact(thread_id: int, user: User, db: Session) -> Contact:
+    """Obtém ou cria um contato para a thread (thread já deve ter sido validada como do user)."""
+    thread = _get_tenant_thread_or_404(db, thread_id, user)
     contact = db.query(Contact).filter(Contact.thread_id == thread_id).first()
     if not contact:
-        thread = db.get(Thread, thread_id)
-        if not thread:
-            raise HTTPException(404, "Thread not found")
-        
         # Extrai dados básicos da thread
         contact = Contact(
             thread_id=thread_id,
-            user_id=user_id,
+            user_id=user.id,
             phone=thread.external_user_phone,
             name=thread.title or f"Contato {thread_id}",
         )
@@ -43,21 +92,31 @@ def _get_or_create_contact(thread_id: int, user_id: int, db: Session) -> Contact
 def get_contact_by_thread(
     thread_id: int,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Obtém contato por thread_id (cria se não existir)"""
-    contact = _get_or_create_contact(thread_id, user.id, db)
+    """Obtém contato por thread_id (cria se não existir). Thread deve pertencer ao escopo do usuário."""
+    contact = _get_or_create_contact(thread_id, user, db)
     return contact
 
 
 @router.get("", response_model=List[ContactRead])
 def list_contacts(
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Lista todos os contatos do usuário"""
-    # Retorna todos os contatos (compartilhados)
-    contacts = db.query(Contact).order_by(desc(Contact.last_interaction_at)).all()
+    """Lista contatos cuja thread pertence ao escopo do usuário (tenant ou user)."""
+    q = (
+        db.query(Contact)
+        .join(Thread, Contact.thread_id == Thread.id)
+        .order_by(desc(Contact.last_interaction_at))
+    )
+    if getattr(user, "tenant_id", None) is not None:
+        q = q.filter(Thread.tenant_id == user.tenant_id)
+    else:
+        q = q.filter(Thread.user_id == user.id)
+    contacts = q.all()
     return contacts
 
 
@@ -65,12 +124,11 @@ def list_contacts(
 def get_contact(
     contact_id: int,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Obtém detalhes de um contato"""
-    contact = db.get(Contact, contact_id)
-    if not contact:
-        raise HTTPException(404, "Contact not found")
+    """Obtém detalhes de um contato. Contato deve pertencer ao escopo do usuário (via thread)."""
+    contact = _get_tenant_contact_or_404(db, contact_id, user)
     return contact
 
 
@@ -78,21 +136,25 @@ def get_contact(
 def create_contact(
     payload: ContactCreate,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
+    __: None = Depends(require_active_subscription),
 ):
-    """Cria um novo contato"""
-    thread = db.get(Thread, payload.thread_id)
-    if not thread:
-        raise HTTPException(404, "Thread not found")
-    
+    """Cria um novo contato. Thread deve pertencer ao escopo do usuário."""
+    thread = _get_tenant_thread_or_404(db, payload.thread_id, user)
+
     # Verifica se já existe
     existing = db.query(Contact).filter(Contact.thread_id == payload.thread_id).first()
     if existing:
         raise HTTPException(400, "Contact already exists for this thread")
-    
+
+    if getattr(thread, "tenant_id", None) is not None:
+        check_tenant_limit_contacts(db, thread.tenant_id)
+
     contact = Contact(
         thread_id=payload.thread_id,
         user_id=user.id,
+        tenant_id=getattr(thread, "tenant_id", None),
         name=payload.name,
         email=payload.email,
         phone=payload.phone or thread.external_user_phone,
@@ -109,13 +171,12 @@ def update_contact(
     contact_id: int,
     payload: ContactUpdate,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Atualiza dados do contato"""
-    contact = db.get(Contact, contact_id)
-    if not contact:
-        raise HTTPException(404, "Contact not found")
-    
+    """Atualiza dados do contato. Contato deve pertencer ao escopo do usuário (via thread)."""
+    contact = _get_tenant_contact_or_404(db, contact_id, user)
+
     if payload.name is not None:
         contact.name = payload.name
     if payload.email is not None:
@@ -136,13 +197,12 @@ def add_tag(
     contact_id: int,
     payload: ContactTagCreate,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Adiciona tag ao contato"""
-    contact = db.get(Contact, contact_id)
-    if not contact:
-        raise HTTPException(404, "Contact not found")
-    
+    """Adiciona tag ao contato. Contato deve pertencer ao escopo do usuário (via thread)."""
+    contact = _get_tenant_contact_or_404(db, contact_id, user)
+
     # Verifica se já existe
     existing = db.query(ContactTag).filter(
         ContactTag.contact_id == contact_id,
@@ -163,13 +223,12 @@ def remove_tag(
     contact_id: int,
     tag_id: int,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Remove tag do contato"""
-    contact = db.get(Contact, contact_id)
-    if not contact:
-        raise HTTPException(404, "Contact not found")
-    
+    """Remove tag do contato. Contato deve pertencer ao escopo do usuário (via thread)."""
+    contact = _get_tenant_contact_or_404(db, contact_id, user)
+
     tag = db.get(ContactTag, tag_id)
     if not tag or tag.contact_id != contact_id:
         raise HTTPException(404, "Tag not found")
@@ -185,13 +244,12 @@ def add_note(
     contact_id: int,
     payload: ContactNoteCreate,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Adiciona nota ao contato"""
-    contact = db.get(Contact, contact_id)
-    if not contact:
-        raise HTTPException(404, "Contact not found")
-    
+    """Adiciona nota ao contato. Contato deve pertencer ao escopo do usuário (via thread)."""
+    contact = _get_tenant_contact_or_404(db, contact_id, user)
+
     note = ContactNote(
         contact_id=contact_id,
         user_id=user.id,
@@ -208,13 +266,12 @@ def delete_note(
     contact_id: int,
     note_id: int,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Remove nota do contato"""
-    contact = db.get(Contact, contact_id)
-    if not contact:
-        raise HTTPException(404, "Contact not found")
-    
+    """Remove nota do contato. Contato deve pertencer ao escopo do usuário (via thread)."""
+    contact = _get_tenant_contact_or_404(db, contact_id, user)
+
     note = db.get(ContactNote, note_id)
     if not note or note.contact_id != contact_id:
         raise HTTPException(404, "Note not found")
@@ -230,13 +287,12 @@ def create_reminder(
     contact_id: int,
     payload: ContactReminderCreate,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Cria lembrete de follow-up"""
-    contact = db.get(Contact, contact_id)
-    if not contact:
-        raise HTTPException(404, "Contact not found")
-    
+    """Cria lembrete de follow-up. Contato deve pertencer ao escopo do usuário (via thread)."""
+    contact = _get_tenant_contact_or_404(db, contact_id, user)
+
     reminder = ContactReminder(
         contact_id=contact_id,
         user_id=user.id,
@@ -255,13 +311,12 @@ def update_reminder(
     reminder_id: int,
     completed: Optional[bool] = Query(None),
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Atualiza lembrete (marca como completo)"""
-    contact = db.get(Contact, contact_id)
-    if not contact:
-        raise HTTPException(404, "Contact not found")
-    
+    """Atualiza lembrete (marca como completo). Contato deve pertencer ao escopo do usuário (via thread)."""
+    contact = _get_tenant_contact_or_404(db, contact_id, user)
+
     reminder = db.get(ContactReminder, reminder_id)
     if not reminder or reminder.contact_id != contact_id:
         raise HTTPException(404, "Reminder not found")
@@ -278,12 +333,11 @@ def update_reminder(
 def list_reminders(
     contact_id: int,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("crm")),
 ):
-    """Lista lembretes do contato"""
-    contact = db.get(Contact, contact_id)
-    if not contact:
-        raise HTTPException(404, "Contact not found")
-    
+    """Lista lembretes do contato. Contato deve pertencer ao escopo do usuário (via thread)."""
+    contact = _get_tenant_contact_or_404(db, contact_id, user)
+
     return contact.reminders
 

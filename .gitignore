@@ -29,6 +29,7 @@ infra/db_data/
 # Env & secrets
 *.env
 .env
+api/dev.db
 infra/.env
 infra/.env.local
 infra/.env.*.local

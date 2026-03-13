@@ -1,6 +1,6 @@
 // frontend/src/pages/Profile.tsx
 import React, { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
 import {
   AreaChart,
   Area,
@@ -16,8 +16,8 @@ import {
   Legend,
   ResponsiveContainer,
 } from "recharts";
-import { useAuth } from "../auth";
-import { getProfile, getUsage, getStats } from "../api";
+import { useAuth, useIsPlatformAdmin, useIsTenantAdmin } from "../auth";
+import { getProfile, getUsage, getStats } from "../lib/api";
 
 /** =========================
  * Tipos
@@ -212,7 +212,9 @@ function MiniHeatmap24x7({
  * ========================= */
 export default function Profile() {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, features, tenant } = useAuth();
+  const isPlatformAdmin = useIsPlatformAdmin();
+  const isTenantAdmin = useIsTenantAdmin();
 
   const [profile, setProfile] = useState<ProfileData | null>(null);
   const [usage, setUsage] = useState<UsageData | null>(null);
@@ -250,7 +252,10 @@ export default function Profile() {
   }, []);
 
   const data = profile || fallback;
-  const planLabel = data.plan || "Trial";
+  const planLabel =
+    typeof data.plan === "object" && data.plan !== null
+      ? (data.plan as { name?: string; key?: string }).name ?? (data.plan as { key?: string }).key ?? "Trial"
+      : String(data.plan || "Trial");
 
   const totalUser = stats?.user_messages ?? usage?.user_sent ?? 0;
   const totalAssistant = stats?.assistant_messages ?? usage?.assistant_sent ?? 0;
@@ -262,18 +267,23 @@ export default function Profile() {
     { name: "Assistente", value: totalAssistant, color: "#10b981" },
   ];
 
-  // Mensagens por dia
+  // Mensagens por dia (defensivo: date pode vir null/undefined do backend)
   const chartData = useMemo(() => {
     if (!stats?.messages_by_day || stats.messages_by_day.length === 0) return [];
-    return stats.messages_by_day
-      .slice()
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .map((d) => ({
-        date: new Date(d.date).toLocaleDateString("pt-BR", { month: "short", day: "numeric" }),
-        user: d.user || 0,
-        assistant: d.assistant || 0,
-        total: (d.user || 0) + (d.assistant || 0),
-      }));
+    try {
+      return stats.messages_by_day
+        .slice()
+        .filter((d) => d && (d.date != null && d.date !== ""))
+        .sort((a, b) => String(a?.date ?? "").localeCompare(String(b?.date ?? "")))
+        .map((d) => ({
+          date: new Date(d.date).toLocaleDateString("pt-BR", { month: "short", day: "numeric" }),
+          user: d.user || 0,
+          assistant: d.assistant || 0,
+          total: (d.user || 0) + (d.assistant || 0),
+        }));
+    } catch {
+      return [];
+    }
   }, [stats?.messages_by_day]);
 
   // Mensagens por hora
@@ -307,21 +317,31 @@ export default function Profile() {
     ].filter((item) => item.value > 0);
   }, [stats?.lead_levels, stats?.threads]);
 
-  // Crescimento de conversas
+  // Crescimento de conversas (defensivo)
   const growthData = useMemo(() => {
     if (!stats?.threads_growth || stats.threads_growth.length === 0) return [];
-    return stats.threads_growth.map((d) => ({
-      date: new Date(d.date).toLocaleDateString("pt-BR", { month: "short", day: "numeric" }),
-      conversas: d.count,
-    }));
+    try {
+      return stats.threads_growth
+        .filter((d) => d && (d.date != null && d.date !== ""))
+        .map((d) => ({
+          date: new Date(d.date).toLocaleDateString("pt-BR", { month: "short", day: "numeric" }),
+          conversas: Number(d?.count) || 0,
+        }));
+    } catch {
+      return [];
+    }
   }, [stats?.threads_growth]);
 
-  // Distribuição por origem
+  // Distribuição por origem (defensivo)
   const originData = useMemo(() => {
     if (!stats?.origin_distribution || stats.origin_distribution.length === 0) return [];
-    return stats.origin_distribution
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 6);
+    try {
+      return [...stats.origin_distribution]
+        .sort((a, b) => (Number(b?.count) || 0) - (Number(a?.count) || 0))
+        .slice(0, 6);
+    } catch {
+      return [];
+    }
   }, [stats?.origin_distribution]);
 
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
@@ -354,7 +374,7 @@ export default function Profile() {
   // Skeleton
   if (loading) {
     return (
-      <div style={{ padding: 14, display: "grid", gap: 12 }}>
+      <div className="internal-page" style={{ display: "grid", gap: 12 }}>
         <div className="profile-card" style={{ height: 120 }} />
         <div className="profile-card" style={{ height: 120 }} />
         <div className="profile-card" style={{ height: 320 }} />
@@ -363,37 +383,19 @@ export default function Profile() {
   }
 
   return (
-    <div
-      style={{
-        height: "calc(100vh - 56px)", // header global 56px
-        minHeight: 0,
-        overflow: "hidden",
-        display: "grid",
-        gridTemplateRows: "auto 1fr",
-        background: "var(--bg)",
-      }}
-    >
-      {/* Topo fixo */}
-      <div style={{ padding: 14 }}>
+    <div className="internal-page">
+      {/* Topo */}
+      <div style={{ marginBottom: 14 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <button className="btn soft" onClick={() => navigate(-1)} title="Voltar" style={{ padding: "6px 10px" }}>
-            ← Voltar
-          </button>
+          <Link to="/profile" className="btn soft" style={{ padding: "6px 10px", textDecoration: "none", color: "inherit" }}>
+            ← Minha conta
+          </Link>
           <h2 className="profile-title" style={{ margin: 0 }}>Minha conta</h2>
         </div>
       </div>
 
-      {/* Conteúdo rolável */}
-      <div
-        style={{
-          overflowY: "auto",
-          minHeight: 0,
-          padding: "0 14px 14px",
-          display: "grid",
-          gap: 14,
-          alignContent: "start",
-        }}
-      >
+      {/* Conteúdo */}
+      <div style={{ display: "grid", gap: 14, alignContent: "start" }}>
         {/* Header */}
         <div className="profile-card" style={{ display: "grid", gap: 14 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
@@ -423,6 +425,120 @@ export default function Profile() {
             <KV k="Criado em" v={formatDate(data.created_at)} />
             <KV k="Última atividade" v={formatDate(stats?.last_activity ?? data.last_activity_at)} />
           </div>
+
+          {/* Acesso rápido — para todos */}
+          <div className="profile-quick-section">
+            <h3 className="profile-quick-section-title">Acesso rápido</h3>
+            <p className="small" style={{ margin: "0 0 10px", color: "var(--muted)" }}>
+              {isPlatformAdmin ? "Links da plataforma e do seu tenant." : isTenantAdmin ? "Configurações do workspace e uso diário." : "Seus atalhos principais."}
+            </p>
+            <ul className="profile-quick-links">
+              <li>
+                <Link to="/billing" className="profile-quick-link-card">
+                  <div className="profile-quick-link-title">Minha assinatura <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                  <p className="profile-quick-link-desc">Plano, faturamento e uso</p>
+                </Link>
+              </li>
+              <li>
+                <Link to="/notifications" className="profile-quick-link-card">
+                  <div className="profile-quick-link-title">Notificações <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                  <p className="profile-quick-link-desc">Alertas operacionais do workspace</p>
+                </Link>
+              </li>
+              {features?.stats && (
+                <li>
+                  <Link to="/dashboard" className="profile-quick-link-card">
+                    <div className="profile-quick-link-title">Início / Dashboard <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                    <p className="profile-quick-link-desc">Visão geral e primeiros passos</p>
+                  </Link>
+                </li>
+              )}
+              {features?.tasks && (
+                <li>
+                  <Link to="/tasks" className="profile-quick-link-card">
+                    <div className="profile-quick-link-title">Tarefas <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                    <p className="profile-quick-link-desc">Suas tarefas e prazos</p>
+                  </Link>
+                </li>
+              )}
+              {features?.chat && (
+                <li>
+                  <Link to="/chat" className="profile-quick-link-card">
+                    <div className="profile-quick-link-title">Chat <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                    <p className="profile-quick-link-desc">Conversas e atendimento</p>
+                  </Link>
+                </li>
+              )}
+            </ul>
+          </div>
+
+          {/* Acesso rápido — admin e tenant_admin */}
+          {(isPlatformAdmin || isTenantAdmin) && (
+            <div className="profile-quick-section">
+              <div className="profile-quick-sections-grid">
+                {isPlatformAdmin && (
+                  <section>
+                    <h3 className="profile-quick-section-title">Admin da plataforma</h3>
+                    <ul className="profile-quick-links">
+                      <li>
+                        <Link to="/admin/dashboard" className="profile-quick-link-card">
+                          <div className="profile-quick-link-title">Dashboard da plataforma <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                          <p className="profile-quick-link-desc">Visão geral de todos os tenants e uso</p>
+                        </Link>
+                      </li>
+                      <li>
+                        <Link to="/admin/tenants" className="profile-quick-link-card">
+                          <div className="profile-quick-link-title">Administrar tenants <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                          <p className="profile-quick-link-desc">Listar e editar tenants, features e convites</p>
+                        </Link>
+                      </li>
+                      <li>
+                        <Link to="/admin/plans" className="profile-quick-link-card">
+                          <div className="profile-quick-link-title">Planos <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                          <p className="profile-quick-link-desc">Planos, limites e Stripe</p>
+                        </Link>
+                      </li>
+                      <li>
+                        <Link to="/admin/audit" className="profile-quick-link-card">
+                          <div className="profile-quick-link-title">Auditoria <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                          <p className="profile-quick-link-desc">Histórico de ações na plataforma</p>
+                        </Link>
+                      </li>
+                    </ul>
+                  </section>
+                )}
+                {(isTenantAdmin || isPlatformAdmin) && (
+                  <section>
+                    <h3 className="profile-quick-section-title">Meu tenant</h3>
+                    <ul className="profile-quick-links">
+                      {isTenantAdmin && (
+                        <li>
+                          <Link to="/settings" className="profile-quick-link-card">
+                            <div className="profile-quick-link-title">Configurações do tenant <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                            <p className="profile-quick-link-desc">Branding, SMTP, idioma e preferências do agente</p>
+                          </Link>
+                        </li>
+                      )}
+                      {isTenantAdmin && tenant?.id && (
+                        <li>
+                          <Link to={`/admin/tenants/${tenant.id}`} className="profile-quick-link-card">
+                            <div className="profile-quick-link-title">Gerenciar meu tenant <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                            <p className="profile-quick-link-desc">Features, usuários e detalhes do tenant</p>
+                          </Link>
+                        </li>
+                      )}
+                      <li>
+                        <Link to="/analytics" className="profile-quick-link-card">
+                          <div className="profile-quick-link-title">Analytics <span className="profile-quick-link-arrow" aria-hidden>→</span></div>
+                          <p className="profile-quick-link-desc">Métricas por período (threads, mensagens, atividade)</p>
+                        </Link>
+                      </li>
+                    </ul>
+                  </section>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* KPIs gerais */}
@@ -997,8 +1113,9 @@ export default function Profile() {
  * Helpers visuais
  * ========================= */
 function KV({ k, v }: { k: string; v: string }) {
+  const safeV = typeof v === "string" ? v : v != null ? String(v) : "—";
   return (
-    <div className="kv"><span className="kv-k">{k}</span><span className="kv-v">{v}</span></div>
+    <div className="kv"><span className="kv-k">{k}</span><span className="kv-v">{safeV}</span></div>
   );
 }
 

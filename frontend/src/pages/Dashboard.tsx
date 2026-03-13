@@ -1,6 +1,7 @@
 // frontend/src/pages/Dashboard.tsx
 import React, { useEffect, useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
+import { useAuth } from "../auth";
 import {
   LineChart,
   Line,
@@ -23,13 +24,17 @@ import {
   createThread,
   deleteThread,
   getStats,
+  getTenantDashboard,
   type Thread,
   type StatsResponse,
-} from "../api";
+  type TenantDashboardData,
+} from "../lib/api";
 
 export default function Dashboard() {
   const [threads, setThreads] = useState<Thread[]>([]);
   const [stats, setStats] = useState<StatsResponse | null>(null);
+  const [tenantDashboard, setTenantDashboard] = useState<TenantDashboardData | null>(null);
+  const [loadingTenantDashboard, setLoadingTenantDashboard] = useState(true);
   const [loadingThreads, setLoadingThreads] = useState(true);
   const [loadingStats, setLoadingStats] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -37,6 +42,9 @@ export default function Dashboard() {
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
   const [isTablet, setIsTablet] = useState(window.innerWidth < 1024);
   const navigate = useNavigate();
+  const { features, is_tenant_admin, tenant } = useAuth();
+  const showStats = features?.stats === true;
+  const tenantId = tenant?.id;
 
   useEffect(() => {
     const handleResize = () => {
@@ -75,6 +83,14 @@ export default function Dashboard() {
   useEffect(() => {
     refreshThreads();
     refreshStats();
+  }, []);
+
+  useEffect(() => {
+    setLoadingTenantDashboard(true);
+    getTenantDashboard()
+      .then(setTenantDashboard)
+      .catch(() => setTenantDashboard(null))
+      .finally(() => setLoadingTenantDashboard(false));
   }, []);
 
   async function handleCreate() {
@@ -187,17 +203,241 @@ export default function Dashboard() {
   }, [stats]);
 
   return (
-    <section style={{ 
-      display: "grid", 
-      gap: isMobile ? 12 : 16,
-      padding: 0,
-      maxWidth: "100%",
-      overflow: "hidden",
-      boxSizing: "border-box"
-    }}>
-      <h1 className="profile-title" style={{ fontSize: isMobile ? 18 : 22, margin: 0 }}>
-        Dashboard
+    <div className="internal-page">
+      <section style={{
+        display: "grid",
+        gap: isMobile ? 12 : 16,
+        padding: 0,
+        maxWidth: "100%",
+        overflow: "hidden",
+        boxSizing: "border-box",
+      }}>
+      <h1 className="internal-page-title" style={{ fontSize: isMobile ? 18 : 22, margin: 0 }}>
+        Início
       </h1>
+      <p className="internal-page-subtitle" style={{ marginTop: 4, marginBottom: 16 }}>
+        O que está acontecendo no seu workspace
+      </p>
+
+      {/* Ações rápidas — sempre visível para navegação clara */}
+      <div style={{ marginBottom: 20 }}>
+        <div className="small" style={{ color: "var(--muted)", marginBottom: 8, fontWeight: 600 }}>Ações rápidas</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          <button type="button" className="btn soft" onClick={() => navigate("/chat")} style={{ padding: "8px 14px" }}>
+            Chat
+          </button>
+          {features?.crm && (
+            <button type="button" className="btn soft" onClick={() => navigate("/contacts")} style={{ padding: "8px 14px" }}>
+              Contatos
+            </button>
+          )}
+          {features?.tasks && (
+            <button type="button" className="btn soft" onClick={() => navigate("/tasks")} style={{ padding: "8px 14px" }}>
+              Tarefas
+            </button>
+          )}
+          <button type="button" className="btn soft" onClick={() => navigate("/notifications")} style={{ padding: "8px 14px" }}>
+            Notificações
+          </button>
+          {showStats && (
+            <button type="button" className="btn soft" onClick={() => navigate("/analytics")} style={{ padding: "8px 14px" }}>
+              Analytics
+            </button>
+          )}
+          <button type="button" className="btn soft" onClick={() => navigate("/billing")} style={{ padding: "8px 14px" }}>
+            Assinatura
+          </button>
+          {is_tenant_admin && (
+            <>
+              <button type="button" className="btn soft" onClick={() => navigate("/settings")} style={{ padding: "8px 14px" }}>
+                Configurações
+              </button>
+              {tenantId != null && (
+                <button type="button" className="btn soft" onClick={() => navigate(`/admin/tenants/${tenantId}`)} style={{ padding: "8px 14px" }}>
+                  Este tenant
+                </button>
+              )}
+              <button type="button" className="btn soft" onClick={() => navigate("/profile")} style={{ padding: "8px 14px" }}>
+                Minha conta
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Visão operacional do workspace (Fase 16) */}
+      {loadingTenantDashboard ? (
+        <div className="small" style={{ color: "var(--muted)" }}>Carregando visão do workspace…</div>
+      ) : tenantDashboard?.tenant && (
+        <div className="profile-card" style={{ marginBottom: 16, padding: 16 }}>
+          <div className="profile-title" style={{ marginBottom: 4, fontSize: 16 }}>Resumo do workspace — {tenantDashboard.tenant.name}</div>
+          <p className="small" style={{ color: "var(--muted)", marginBottom: 12 }}>Plano, uso e situação do seu workspace.</p>
+          <div style={{ display: "grid", gridTemplateColumns: isMobile ? "repeat(2, 1fr)" : "repeat(auto-fill, minmax(120px, 1fr))", gap: 10, marginBottom: 12 }}>
+            {tenantDashboard.plan && (
+              <div style={{ padding: 10, background: "var(--panel)", borderRadius: 8, border: "1px solid var(--border)" }}>
+                <div className="small" style={{ color: "var(--muted)", marginBottom: 4 }}>Plano</div>
+                <div style={{ fontWeight: 600, color: "var(--text)" }}>{tenantDashboard.plan.name}</div>
+              </div>
+            )}
+            <div style={{ padding: 10, background: "var(--panel)", borderRadius: 8, border: "1px solid var(--border)" }}>
+              <div className="small" style={{ color: "var(--muted)", marginBottom: 4 }}>Billing</div>
+              <div style={{ fontWeight: 600, color: tenantDashboard.billing_state?.should_block ? "var(--danger)" : "var(--text)" }}>
+                {tenantDashboard.billing?.billing_status ?? "—"}
+              </div>
+            </div>
+            <div style={{ padding: 10, background: "var(--panel)", borderRadius: 8, border: "1px solid var(--border)" }}>
+              <div className="small" style={{ color: "var(--muted)", marginBottom: 4 }}>Usuários</div>
+              <div style={{ fontWeight: 600, color: "var(--text)" }}>{tenantDashboard.users?.active ?? 0} / {tenantDashboard.users?.total ?? 0}</div>
+            </div>
+            <div style={{ padding: 10, background: "var(--panel)", borderRadius: 8, border: "1px solid var(--border)" }}>
+              <div className="small" style={{ color: "var(--muted)", marginBottom: 4 }}>Agentes</div>
+              <div style={{ fontWeight: 600, color: "var(--text)" }}>{tenantDashboard.agents?.total ?? 0}</div>
+            </div>
+            <div style={{ padding: 10, background: "var(--panel)", borderRadius: 8, border: "1px solid var(--border)" }}>
+              <div className="small" style={{ color: "var(--muted)", marginBottom: 4 }}>Contatos</div>
+              <div style={{ fontWeight: 600, color: "var(--text)" }}>{tenantDashboard.contacts?.total ?? 0}</div>
+            </div>
+            <div style={{ padding: 10, background: "var(--panel)", borderRadius: 8, border: "1px solid var(--border)" }}>
+              <div className="small" style={{ color: "var(--muted)", marginBottom: 4 }}>Threads (mês)</div>
+              <div style={{ fontWeight: 600, color: "var(--text)" }}>{tenantDashboard.threads?.month ?? 0}</div>
+            </div>
+          </div>
+          {/* Primeiros passos (onboarding) — tenant_admin: pendências ou mensagem de pronto */}
+          {tenantDashboard.setup_status && is_tenant_admin && (() => {
+            const s = tenantDashboard.setup_status;
+            const pending = !s.branding_configured || !s.has_active_agent || !s.smtp_configured || !s.has_extra_user || !s.invite_sent || !s.has_activity;
+            if (pending) {
+              return (
+                <div style={{ marginBottom: 16, padding: 12, background: "var(--soft)", borderRadius: 10, border: "1px solid var(--border)" }}>
+                  <div className="small" style={{ color: "var(--muted)", marginBottom: 4, fontWeight: 600 }}>Primeiros passos</div>
+                  <p style={{ margin: "0 0 10px", fontSize: 12, color: "var(--muted)" }}>Conclua os itens abaixo para colocar o workspace em uso. Use os botões para ir direto ao lugar certo.</p>
+                  <ul style={{ listStyle: "none", padding: 0, margin: 0, fontSize: 13, display: "flex", flexDirection: "column", gap: 8 }}>
+                    <li style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      {s.branding_configured ? "✓" : "○"}
+                      <span style={{ color: s.branding_configured ? "var(--muted)" : "var(--text)" }}>1. Branding (nome, logo, cores)</span>
+                      {!s.branding_configured && (
+                        <button type="button" className="btn soft" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => navigate("/settings")}>
+                          Ir para Configurações
+                        </button>
+                      )}
+                    </li>
+                    <li style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      {s.has_active_agent ? "✓" : "○"}
+                      <span style={{ color: s.has_active_agent ? "var(--muted)" : "var(--text)" }}>2. Primeiro agent ativo</span>
+                      {!s.has_active_agent && tenantId != null && (
+                        <button type="button" className="btn soft" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => navigate(`/admin/tenants/${tenantId}`)}>
+                          Ir para Este tenant
+                        </button>
+                      )}
+                    </li>
+                    <li style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      {s.smtp_configured ? "✓" : "○"}
+                      <span style={{ color: s.smtp_configured ? "var(--muted)" : "var(--text)" }}>3. SMTP (convites por e-mail)</span>
+                      {!s.smtp_configured && (
+                        <button type="button" className="btn soft" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => navigate("/settings")}>
+                          Ir para Configurações
+                        </button>
+                      )}
+                    </li>
+                    <li style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      {s.invite_sent ? "✓" : "○"}
+                      <span style={{ color: s.invite_sent ? "var(--muted)" : "var(--text)" }}>4. Convite enviado</span>
+                      {!s.invite_sent && tenantId != null && (
+                        <button type="button" className="btn soft" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => navigate(`/admin/tenants/${tenantId}`)}>
+                          Ir para Este tenant
+                        </button>
+                      )}
+                    </li>
+                    <li style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      {s.has_activity ? "✓" : "○"}
+                      <span style={{ color: s.has_activity ? "var(--muted)" : "var(--text)" }}>5. Workspace em uso (chat/contatos)</span>
+                      {!s.has_activity && (
+                        <button type="button" className="btn soft" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => navigate("/chat")}>
+                          Ir para Chat
+                        </button>
+                      )}
+                    </li>
+                  </ul>
+                </div>
+              );
+            }
+            return (
+              <div style={{ marginBottom: 16, padding: 12, background: "var(--primary-soft)", borderRadius: 10, border: "1px solid var(--primary-color)" }}>
+                <div style={{ fontWeight: 600, color: "var(--primary-color)", marginBottom: 4 }}>Workspace pronto para operação</div>
+                <p style={{ margin: 0, fontSize: 12, color: "var(--muted)" }}>Branding, agent, SMTP, convite e uso estão ok. Ajustes em Configurações ou em Este tenant.</p>
+              </div>
+            );
+          })()}
+          {/* Situação operacional: destaque para bloqueio, graça e alertas */}
+          {(tenantDashboard.billing_state?.is_grace || tenantDashboard.billing_state?.should_block) && (
+            <div className="small" style={{ color: "var(--muted)", marginBottom: 8, fontWeight: 600 }}>Situação operacional</div>
+          )}
+          {tenantDashboard.billing_state?.is_grace && (
+            <div style={{ padding: 10, marginBottom: 10, background: "var(--warning)", color: "var(--bg)", borderRadius: 8, fontSize: 13 }}>
+              Período de graça até {tenantDashboard.billing?.grace_until ? new Date(tenantDashboard.billing.grace_until as string).toLocaleDateString("pt-BR") : "—"}. Regularize o pagamento.
+            </div>
+          )}
+          {tenantDashboard.billing_state?.should_block && (
+            <div style={{ padding: 10, marginBottom: 10, background: "var(--danger)", color: "#fff", borderRadius: 8, fontSize: 13 }}>
+              Billing bloqueado. {tenantDashboard.billing_state?.reason ?? "Regularize o pagamento."}
+            </div>
+          )}
+          {tenantDashboard.usage_alerts && Object.keys(tenantDashboard.usage_alerts).length > 0 && (
+            <div style={{ marginBottom: 10 }}>
+              <div className="small" style={{ color: "var(--muted)", marginBottom: 6 }}>Uso vs limites</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {Object.entries(tenantDashboard.usage_alerts).map(([key, a]) => (
+                  <span
+                    key={key}
+                    style={{
+                      padding: "4px 10px",
+                      borderRadius: 6,
+                      fontSize: 12,
+                      background: a.level === "critical" ? "var(--danger)" : a.level === "warning" ? "var(--warning, #b45309)" : "var(--panel)",
+                      color: a.level === "critical" || a.level === "warning" ? "#fff" : "var(--text)",
+                    }}
+                  >
+                    {key}: {a.percent}%
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {tenantDashboard.users?.pending_invites > 0 && (
+            <div className="small" style={{ color: "var(--muted)", marginBottom: 8 }}>
+              Convites pendentes: <strong>{tenantDashboard.users.pending_invites}</strong>
+            </div>
+          )}
+          <div style={{ marginTop: 10 }}>
+            <div className="small" style={{ color: "var(--muted)", marginBottom: 6 }}>Atividade recente</div>
+            {tenantDashboard.recent_activity?.length > 0 ? (
+              <ul style={{ listStyle: "none", padding: 0, margin: 0, fontSize: 12, color: "var(--text)" }}>
+                {tenantDashboard.recent_activity.slice(0, 5).map((a) => (
+                  <li key={a.id} style={{ padding: "4px 0", borderBottom: "1px solid var(--border)" }}>
+                    {a.action} — {a.message || a.resource_type} {a.created_at ? new Date(a.created_at).toLocaleString("pt-BR") : ""}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="small" style={{ color: "var(--muted)", margin: 0 }}>Ainda não há atividade recente.</p>
+            )}
+          </div>
+          <div style={{ marginTop: 10 }}>
+            <div className="small" style={{ color: "var(--muted)", marginBottom: 6 }}>Notificações</div>
+            {tenantDashboard.notifications?.length > 0 ? (
+              <ul style={{ listStyle: "none", padding: 0, margin: 0, fontSize: 12 }}>
+                {tenantDashboard.notifications.slice(0, 5).map((n) => (
+                  <li key={n.id} style={{ padding: "4px 0", borderBottom: "1px solid var(--border)", color: n.level === "critical" ? "var(--danger)" : "var(--text)" }}>
+                    {n.title}: {n.message}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="small" style={{ color: "var(--muted)", margin: 0 }}>Nenhuma notificação por enquanto.</p>
+            )}
+          </div>
+        </div>
+      )}
 
       <div
         style={{
@@ -856,6 +1096,7 @@ export default function Dashboard() {
         </div>
       </div>
     </section>
+    </div>
   );
 }
 

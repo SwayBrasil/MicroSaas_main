@@ -68,8 +68,16 @@ function NavBtn({
 }
 
 export default function AppHeader() {
-  const { logout } = useAuth();
+  const { logout, tenant, features } = useAuth();
+  const companyName = tenant?.branding?.company_name ?? "Sway";
+  const logoUrl = tenant?.branding?.logo_url;
   const navigate = useNavigate();
+  const feat = (key: string) => (features && typeof features[key] === "boolean" ? features[key] : true);
+  const showStats = feat("stats");
+  const showChat = feat("chat");
+  const showCrm = feat("crm");
+  const showKanban = feat("kanban");
+  const showTasks = feat("tasks");
   const { isDark, toggle } = useDarkMode();
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
   const [showMenu, setShowMenu] = useState(false);
@@ -107,7 +115,7 @@ export default function AppHeader() {
       }}
       aria-label="Barra superior"
     >
-      {/* Logo */}
+      {/* Logo (branding dinâmico: logo_url ou ícone SWAY + company_name) */}
       <div
         className="logo"
         style={{ 
@@ -119,33 +127,40 @@ export default function AppHeader() {
         }}
         onClick={() => navigate("/")}
       >
-        <svg width={isMobile ? 18 : 20} height={isMobile ? 18 : 20} viewBox="0 0 24 24" aria-hidden>
-          <defs>
-            <linearGradient id="g2" x1="0" x2="1" y1="0" y2="1">
-              <stop offset="0" stopColor="var(--brand)" />
-              <stop offset="1" stopColor="var(--brand-2)" />
-            </linearGradient>
-          </defs>
-        <circle cx="12" cy="12" r="10" fill="url(#g2)" />
-        <path d="M7 12h10M12 7v10" stroke="white" strokeWidth="1.6" strokeLinecap="round" />
-        </svg>
+        {logoUrl ? (
+          <img src={logoUrl} alt="" style={{ height: isMobile ? 18 : 20, width: "auto", objectFit: "contain" }} />
+        ) : (
+          <svg width={isMobile ? 18 : 20} height={isMobile ? 18 : 20} viewBox="0 0 24 24" aria-hidden>
+            <defs>
+              <linearGradient id="g2" x1="0" x2="1" y1="0" y2="1">
+                <stop offset="0" stopColor="var(--brand)" />
+                <stop offset="1" stopColor="var(--brand-2)" />
+              </linearGradient>
+            </defs>
+            <circle cx="12" cy="12" r="10" fill="url(#g2)" />
+            <path d="M7 12h10M12 7v10" stroke="white" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+        )}
         <span style={{ 
           fontWeight: 800, 
           fontSize: isMobile ? 14 : 15, 
           letterSpacing: 0.2, 
           userSelect: "none" 
         }}>
-          Sway
+          {companyName}
         </span>
       </div>
 
-      {/* Navegação - Desktop */}
+      {/* Navegação - Desktop (itens condicionais por feature) */}
       {!isMobile && (
         <nav aria-label="Principal" style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-          <NavBtn to="/" title="Chat"><span>Chat</span></NavBtn>
-          <NavBtn to="/contacts" title="Contatos"><span>Contatos</span></NavBtn>
-          <NavBtn to="/kanban" title="Kanban"><span>Kanban</span></NavBtn>
-          <NavBtn to="/tasks" title="Tarefas"><span>Tarefas</span></NavBtn>
+          {showStats && <NavBtn to="/dashboard" title="Início"><span>Início</span></NavBtn>}
+          {showChat && <NavBtn to="/chat" title="Chat"><span>Chat</span></NavBtn>}
+          {showCrm && <NavBtn to="/contacts" title="Contatos"><span>Contatos</span></NavBtn>}
+          {showKanban && <NavBtn to="/kanban" title="Kanban"><span>Kanban</span></NavBtn>}
+          {showTasks && <NavBtn to="/tasks" title="Tarefas"><span>Tarefas</span></NavBtn>}
+          <NavBtn to="/billing" title="Assinatura"><span>Assinatura</span></NavBtn>
+          <NavBtn to="/notifications" title="Notificações"><span>Notificações</span></NavBtn>
           <NavBtn to="/profile" title="Minha conta"><span>Minha conta</span></NavBtn>
 
           <div style={{ width: 1, height: 22, background: "var(--border)", margin: "0 2px" }} />
@@ -279,8 +294,32 @@ export default function AppHeader() {
                   }}
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%" }}>
+                    {showStats && (
                     <button
-                      onClick={() => { navigate("/"); setShowMenu(false); }}
+                      onClick={() => { navigate("/dashboard"); setShowMenu(false); }}
+                      style={{
+                        width: "100%",
+                        textAlign: "left",
+                        padding: "10px 12px",
+                        background: "transparent",
+                        border: "none",
+                        borderRadius: 6,
+                        color: "var(--text)",
+                        cursor: "pointer",
+                        fontSize: 14,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = "var(--bg)"}
+                      onMouseLeave={(e) => e.currentTarget.style.background = "transparent"}
+                    >
+                      🏠 Início
+                    </button>
+                    )}
+                    {showChat && (
+                    <button
+                      onClick={() => { navigate("/chat"); setShowMenu(false); }}
                       style={{
                         width: "100%",
                         textAlign: "left",
@@ -300,6 +339,8 @@ export default function AppHeader() {
                     >
                       💬 Chat
                     </button>
+                    )}
+                    {showCrm && (
                     <button
                       onClick={() => { navigate("/contacts"); setShowMenu(false); }}
                       style={{
@@ -321,6 +362,8 @@ export default function AppHeader() {
                     >
                       👥 Contatos
                     </button>
+                    )}
+                    {showKanban && (
                     <button
                       onClick={() => { navigate("/kanban"); setShowMenu(false); }}
                       style={{
@@ -342,6 +385,8 @@ export default function AppHeader() {
                     >
                       📋 Kanban
                     </button>
+                    )}
+                    {showTasks && (
                     <button
                       onClick={() => { navigate("/tasks"); setShowMenu(false); }}
                       style={{
@@ -362,6 +407,49 @@ export default function AppHeader() {
                       onMouseLeave={(e) => e.currentTarget.style.background = "transparent"}
                     >
                       ✅ Tarefas
+                    </button>
+                    )}
+                    <button
+                      onClick={() => { navigate("/billing"); setShowMenu(false); }}
+                      style={{
+                        width: "100%",
+                        textAlign: "left",
+                        padding: "10px 12px",
+                        background: "transparent",
+                        border: "none",
+                        borderRadius: 6,
+                        color: "var(--text)",
+                        cursor: "pointer",
+                        fontSize: 14,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = "var(--bg)"}
+                      onMouseLeave={(e) => e.currentTarget.style.background = "transparent"}
+                    >
+                      📋 Assinatura
+                    </button>
+                    <button
+                      onClick={() => { navigate("/notifications"); setShowMenu(false); }}
+                      style={{
+                        width: "100%",
+                        textAlign: "left",
+                        padding: "10px 12px",
+                        background: "transparent",
+                        border: "none",
+                        borderRadius: 6,
+                        color: "var(--text)",
+                        cursor: "pointer",
+                        fontSize: 14,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                      onMouseEnter={(e) => e.currentTarget.style.background = "var(--bg)"}
+                      onMouseLeave={(e) => e.currentTarget.style.background = "transparent"}
+                    >
+                      🔔 Notificações
                     </button>
                     <button
                       onClick={() => { navigate("/profile"); setShowMenu(false); }}

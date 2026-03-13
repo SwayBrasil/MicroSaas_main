@@ -11,23 +11,49 @@ from unittest.mock import AsyncMock, patch, MagicMock
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-# Usar SQLite em memória para testes isolados (schema vem do model, sem migrations PG)
+# SQLite :memory: com StaticPool para uma única conexão (evita DB vazio em outro thread)
 TEST_DB_URL = "sqlite:///:memory:"
-engine = create_engine(TEST_DB_URL, connect_args={"check_same_thread": False})
+engine = create_engine(
+    TEST_DB_URL,
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
 Session = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
 @pytest.fixture
 def db_session():
-    from app.models import Base, User, Thread
+    from app.models import Base, User, Thread, Tenant, Agent
+    Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     session = Session()
     try:
-        user = User(email="Admin", password_hash="hash")
+        tenant = Tenant(name="Default", slug="default", status="active")
+        session.add(tenant)
+        session.commit()
+        session.refresh(tenant)
+        user = User(
+            email="admin@takeover-test.com",
+            password_hash="hash",
+            tenant_id=tenant.id,
+            role="tenant_admin",
+            is_active=True,
+        )
         session.add(user)
         session.commit()
         session.refresh(user)
+        agent = Agent(
+            tenant_id=tenant.id,
+            name="Test Agent",
+            slug="test",
+            whatsapp_phone_e164="+5511999999999",
+            owner_user_id=user.id,
+        )
+        session.add(agent)
+        session.commit()
+        session.refresh(agent)
         yield session, user
     finally:
         session.close()
@@ -36,9 +62,13 @@ def db_session():
 @pytest.fixture
 def owner_and_thread(db_session):
     session, user = db_session
-    from app.models import Thread
+    from app.models import Thread, Tenant, Agent
+    tenant = session.query(Tenant).filter(Tenant.slug == "default").first()
+    agent = session.query(Agent).filter(Agent.tenant_id == tenant.id).first()
     t = Thread(
         user_id=user.id,
+        tenant_id=tenant.id,
+        agent_id=agent.id,
         title="Test",
         external_user_phone="+5511999999999",
         human_takeover=False,
@@ -83,10 +113,11 @@ async def test_auto_resume_by_expiration(owner_and_thread):
     logger = logging.getLogger("test")
     with patch("app.main.run_llm", new_callable=AsyncMock, return_value="Resposta da IA"):
         with patch("app.main.whatsapp_send_text"):
-            from app.main import _process_incoming_whatsapp_message
-            result = await _process_incoming_whatsapp_message(
-                "ZAPI", "+5511999999999", "Oi", [], None, session, logger
-            )
+            with patch("app.main._is_first_interaction_of_day", return_value=False):
+                from app.main import _process_incoming_whatsapp_message
+                result = await _process_incoming_whatsapp_message(
+                    "ZAPI", "+5511999999999", "Oi", [], None, session, logger
+                )
     assert result.get("skipped_llm") is not True
     session.refresh(thread)
     assert thread.human_takeover is False
@@ -109,10 +140,11 @@ async def test_auto_resume_by_user_waiting(owner_and_thread):
     logger = logging.getLogger("test")
     with patch("app.main.run_llm", new_callable=AsyncMock, return_value="Resposta"):
         with patch("app.main.whatsapp_send_text"):
-            from app.main import _process_incoming_whatsapp_message
-            result = await _process_incoming_whatsapp_message(
-                "ZAPI", "+5511999999999", "Oi", [], None, session, logger
-            )
+            with patch("app.main._is_first_interaction_of_day", return_value=False):
+                from app.main import _process_incoming_whatsapp_message
+                result = await _process_incoming_whatsapp_message(
+                    "ZAPI", "+5511999999999", "Oi", [], None, session, logger
+                )
     assert result.get("skipped_llm") is not True
     session.refresh(thread)
     assert thread.human_takeover is False
@@ -175,10 +207,11 @@ async def test_thread_with_null_timestamps_stable(owner_and_thread):
     logger = logging.getLogger("test")
     with patch("app.main.run_llm", new_callable=AsyncMock, return_value="Resposta"):
         with patch("app.main.whatsapp_send_text"):
-            from app.main import _process_incoming_whatsapp_message
-            result = await _process_incoming_whatsapp_message(
-                "ZAPI", "+5511999999999", "Oi", [], None, session, logger
-            )
+            with patch("app.main._is_first_interaction_of_day", return_value=False):
+                from app.main import _process_incoming_whatsapp_message
+                result = await _process_incoming_whatsapp_message(
+                    "ZAPI", "+5511999999999", "Oi", [], None, session, logger
+                )
     assert result.get("status") == "ok"
     assert result.get("skipped_llm") is not True
 
@@ -190,16 +223,39 @@ async def test_webhook_from_me_human_sets_takeover_fields():
     from fastapi.testclient import TestClient
     from app.main import app
     from app.db import get_db
-    from app.models import Base, User, Thread
+    from app.models import Base, User, Thread, Tenant, Agent
 
+    Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     session = Session()
-    user = User(email="Admin", password_hash="hash")
+    tenant = Tenant(name="Default", slug="default", status="active")
+    session.add(tenant)
+    session.commit()
+    session.refresh(tenant)
+    user = User(
+        email="admin@webhook-test.com",
+        password_hash="hash",
+        tenant_id=tenant.id,
+        role="tenant_admin",
+        is_active=True,
+    )
     session.add(user)
     session.commit()
     session.refresh(user)
+    agent = Agent(
+        tenant_id=tenant.id,
+        name="Webhook Agent",
+        slug="webhook",
+        whatsapp_phone_e164="+5511888888888",
+        owner_user_id=user.id,
+    )
+    session.add(agent)
+    session.commit()
+    session.refresh(agent)
     thread = Thread(
         user_id=user.id,
+        tenant_id=tenant.id,
+        agent_id=agent.id,
         title="Test",
         external_user_phone="+5511888888888",
         human_takeover=False,
@@ -207,7 +263,6 @@ async def test_webhook_from_me_human_sets_takeover_fields():
     session.add(thread)
     session.commit()
     session.refresh(thread)
-    thread_id = thread.id
 
     def override_get_db():
         try:

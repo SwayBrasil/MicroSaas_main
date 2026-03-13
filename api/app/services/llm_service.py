@@ -501,10 +501,11 @@ async def run_llm(
     message: str,
     thread_history: Optional[List[Dict[str, str]]] = None,
     takeover: bool = False,
+    instructions_override: Optional[str] = None,
 ) -> Optional[str]:
     """
     Gera uma resposta da LLM usando:
-      - system prompt carregado do .env/arquivo
+      - system prompt: instructions_override se fornecido, senão .env/arquivo
       - histórico (limite configurável)
       - mensagem do usuário
 
@@ -518,13 +519,10 @@ async def run_llm(
     messages: List[Dict[str, str]] = []
     
     # RAG desabilitado - não há documentos RAG neste projeto
-    # Carrega contexto RAG relevante
-    # print(f"[RAG] Processando mensagem: {message[:100]}...")
-    # rag_context = _get_rag_context(message, thread_history)
     rag_context = None  # RAG desabilitado
     
-    # Monta system prompt com instruções base (sem RAG)
-    system_content = AGENT_INSTRUCTIONS
+    # Monta system prompt: override por agente ou global
+    system_content = (instructions_override or "").strip() or AGENT_INSTRUCTIONS
     # RAG desabilitado - não carrega documentos externos
     # if rag_context:
     #     system_content += "\n\n--- DOCUMENTOS DE CONHECIMENTO (RAG) ---\n"

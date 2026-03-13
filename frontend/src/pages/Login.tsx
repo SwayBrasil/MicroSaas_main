@@ -2,6 +2,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useAuth } from "../auth";
 
+/** Nome exibido na tela de login quando não há tenant (fallback SWAY). */
+const DEFAULT_APP_NAME = "Sway";
+
 export default function Login() {
   const { login } = useAuth();
 
@@ -15,11 +18,6 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
-  
-  // Debug: verifica se showForm está correto
-  useEffect(() => {
-    console.log("[LOGIN] showForm:", showForm);
-  }, [showForm]);
 
   const emailValid = useMemo(() => email.trim().length >= 3, [email]);
   const passwordValid = useMemo(() => password.trim().length >= 3, [password]);
@@ -92,7 +90,7 @@ export default function Login() {
                 <circle cx="12" cy="12" r="10" fill="url(#g)" />
                 <path d="M7 12h10M12 7v10" stroke="white" strokeWidth="1.6" strokeLinecap="round" />
               </svg>
-              <span style={{ color: "var(--text)" }}>Sway</span>
+              <span style={{ color: "var(--text)" }}>{DEFAULT_APP_NAME}</span>
             </div>
 
             <h1 id="login-title" style={{ margin: 0, textAlign: "center" }}>
@@ -163,7 +161,7 @@ export default function Login() {
               <circle cx="12" cy="12" r="10" fill="url(#g)" />
               <path d="M7 12h10M12 7v10" stroke="white" strokeWidth="1.6" strokeLinecap="round" />
             </svg>
-            <span style={{ color: "var(--text)" }}>Sway</span>
+            <span style={{ color: "var(--text)" }}>{DEFAULT_APP_NAME}</span>
           </div>
 
           <h1 id="login-title" style={{ margin: 0, textAlign: "center" }}>
@@ -199,14 +197,14 @@ export default function Login() {
             )}
             <div style={{ display: "grid", gap: 6 }}>
               <label htmlFor="email" style={{ fontSize: 14, color: "var(--muted)" }}>
-                Usuário
+                E-mail
               </label>
               <input
                 id="email"
                 className="input"
-                placeholder="Digite seu usuário"
-                type="text"
-                autoComplete="username"
+                placeholder="Digite seu e-mail"
+                type="email"
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 aria-invalid={!emailValid}
@@ -216,7 +214,7 @@ export default function Login() {
               />
               {!emailValid && (
                 <span id="email-err" className="small" style={{ color: "#fca5a5" }}>
-                  Informe um usuário válido.
+                  Informe um e-mail válido.
                 </span>
               )}
             </div>

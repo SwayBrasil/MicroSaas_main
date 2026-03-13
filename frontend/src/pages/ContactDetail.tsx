@@ -15,7 +15,7 @@ import {
   type ContactTag,
   type ContactNote,
   type ContactReminder,
-} from "../api";
+} from "../lib/api";
 
 export default function ContactDetail() {
   const { threadId } = useParams<{ threadId: string }>();
@@ -41,7 +41,7 @@ export default function ContactDetail() {
     } catch (error: any) {
       console.error("Erro ao carregar contato:", error);
       // Tenta criar se não existir
-      if (error?.response?.status === 404) {
+      if ((error as { response?: { status?: number }; status?: number })?.response?.status === 404 || (error as { status?: number })?.status === 404) {
         // O backend cria automaticamente, tenta novamente
         setTimeout(loadContact, 500);
       }
@@ -134,30 +134,29 @@ export default function ContactDetail() {
 
   if (loading) {
     return (
-      <div style={{ padding: 24, textAlign: "center" }}>
-        <div>Carregando...</div>
+      <div className="internal-page">
+        <p style={{ color: "var(--muted)" }}>Carregando...</p>
       </div>
     );
   }
 
   if (!contact) {
     return (
-      <div style={{ padding: 24 }}>
-        <div>Contato não encontrado</div>
-        <Link to="/contacts">Voltar para contatos</Link>
+      <div className="internal-page">
+        <p style={{ color: "var(--muted)" }}>Contato não encontrado</p>
+        <div className="internal-page-header">
+          <Link to="/profile">← Minha conta</Link>
+        </div>
       </div>
     );
   }
 
   return (
-    <div style={{ padding: 24, maxWidth: 1000, margin: "0 auto" }}>
-      {/* Header */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
+    <div className="internal-page">
+      <div className="internal-page-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
         <div>
-          <Link to="/contacts" style={{ color: "var(--muted)", textDecoration: "none" }}>
-            ← Voltar para contatos
-          </Link>
-          <h1 style={{ margin: "8px 0 0 0" }}>{contact.name || "Sem nome"}</h1>
+          <Link to="/profile">← Minha conta</Link>
+          <h1 className="internal-page-title" style={{ margin: "8px 0 0 0" }}>{contact.name || "Sem nome"}</h1>
         </div>
         <Link to={`/chat?thread=${contact.thread_id}`} className="btn">
           Ver conversa

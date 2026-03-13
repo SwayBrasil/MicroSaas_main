@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import Thread, Message, User
 from app.schemas import TakeoverToggle, HumanReplyBody
-from app.auth import get_current_user
+from app.auth import get_current_user, require_feature
 
 # ✅ provider WhatsApp (facade - Z-API ou Twilio)
 from app.providers import send_text as whatsapp_send_text
@@ -18,13 +18,29 @@ router = APIRouter(prefix="/threads", tags=["takeover"])
 def _takeover_lock_minutes() -> int:
     return int(os.getenv("HUMAN_TAKEOVER_LOCK_MINUTES", "45"))
 
-@router.post("/{thread_id}/takeover")
-def set_takeover(thread_id: int, body: TakeoverToggle,
-                 user: User = Depends(get_current_user),
-                 db: Session = Depends(get_db)):
+def _get_tenant_thread_or_404(db: Session, thread_id: int, user: User) -> Thread:
+    """Retorna a thread se existir e pertencer ao escopo do usuário (tenant ou user)."""
     t = db.get(Thread, thread_id)
     if not t:
         raise HTTPException(404, "Thread not found")
+    if getattr(user, "tenant_id", None) is not None:
+        if t.tenant_id != user.tenant_id:
+            raise HTTPException(404, "Thread not found")
+    else:
+        if t.user_id != user.id:
+            raise HTTPException(404, "Thread not found")
+    return t
+
+
+@router.post("/{thread_id}/takeover")
+def set_takeover(
+    thread_id: int,
+    body: TakeoverToggle,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("takeover")),
+):
+    t = _get_tenant_thread_or_404(db, thread_id, user)
     t.human_takeover = bool(body.active)
     if body.active:
         now_utc = datetime.now(timezone.utc)
@@ -35,12 +51,14 @@ def set_takeover(thread_id: int, body: TakeoverToggle,
     return {"ok": True, "human_takeover": t.human_takeover}
 
 @router.post("/{thread_id}/human-reply")
-def human_reply(thread_id: int, body: HumanReplyBody,
-                user: User = Depends(get_current_user),
-                db: Session = Depends(get_db)):
-    t = db.get(Thread, thread_id)
-    if not t:
-        raise HTTPException(404, "Thread not found")
+def human_reply(
+    thread_id: int,
+    body: HumanReplyBody,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_feature("takeover")),
+):
+    t = _get_tenant_thread_or_404(db, thread_id, user)
 
     # 1) salva no histórico (marcado como mensagem humana)
     msg = Message(thread_id=t.id, role="assistant", content=body.content, is_human=True)

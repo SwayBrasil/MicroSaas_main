@@ -2,6 +2,7 @@
 import React from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import HeaderApp from "./components/AppHeader";
+import { FeatureGuard } from "./components/FeatureGuard";
 import { ProtectedRoute } from "./ProtectedRoute";
 import Chat from "./pages/Chat";
 import Contacts from "./pages/Contacts";
@@ -63,20 +64,14 @@ export default function App() {
             path="/dashboard"
             element={
               <ProtectedRoute>
-                <>
-                  <HeaderApp />
-                  <div style={{ 
-                    flex: 1, 
-                    maxWidth: "100%", 
-                    margin: "0 auto", 
-                    width: "100%", 
-                    padding: "14px",
-                    overflow: "auto",
-                    boxSizing: "border-box"
-                  }}>
-                    <Dashboard />
-                  </div>
-                </>
+                <FeatureGuard featureKey="stats" fallback="/chat">
+                  <>
+                    <HeaderApp />
+                    <div style={{ flex: 1, maxWidth: "100%", margin: "0 auto", width: "100%", padding: "14px", overflow: "auto", boxSizing: "border-box" }}>
+                      <Dashboard />
+                    </div>
+                  </>
+                </FeatureGuard>
               </ProtectedRoute>
             }
           />
@@ -85,12 +80,14 @@ export default function App() {
             path="/contacts"
             element={
               <ProtectedRoute>
-                <>
-                  <HeaderApp />
-                  <div style={{ flex: 1, maxWidth: 1100, margin: "0 auto", width: "100%", padding: 14 }}>
-                    <Contacts />
-                  </div>
-                </>
+                <FeatureGuard featureKey="crm">
+                  <>
+                    <HeaderApp />
+                    <div style={{ flex: 1, maxWidth: 1100, margin: "0 auto", width: "100%", padding: 14 }}>
+                      <Contacts />
+                    </div>
+                  </>
+                </FeatureGuard>
               </ProtectedRoute>
             }
           />
@@ -99,12 +96,14 @@ export default function App() {
             path="/kanban"
             element={
               <ProtectedRoute>
-                <>
-                  <HeaderApp />
-                  <div style={{ flex: 1, maxWidth: 1100, margin: "0 auto", width: "100%", padding: 14 }}>
-                    <Kanban />
-                  </div>
-                </>
+                <FeatureGuard featureKey="kanban">
+                  <>
+                    <HeaderApp />
+                    <div style={{ flex: 1, maxWidth: 1100, margin: "0 auto", width: "100%", padding: 14 }}>
+                      <Kanban />
+                    </div>
+                  </>
+                </FeatureGuard>
               </ProtectedRoute>
             }
           />
@@ -113,12 +112,14 @@ export default function App() {
             path="/tasks"
             element={
               <ProtectedRoute>
-                <>
-                  <HeaderApp />
-                  <div style={{ flex: 1, maxWidth: 1100, margin: "0 auto", width: "100%", padding: 14 }}>
-                    <Tasks />
-                  </div>
-                </>
+                <FeatureGuard featureKey="tasks">
+                  <>
+                    <HeaderApp />
+                    <div style={{ flex: 1, maxWidth: 1100, margin: "0 auto", width: "100%", padding: 14 }}>
+                      <Tasks />
+                    </div>
+                  </>
+                </FeatureGuard>
               </ProtectedRoute>
             }
           />

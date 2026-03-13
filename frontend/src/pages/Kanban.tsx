@@ -1,6 +1,6 @@
 // frontend/src/pages/Kanban.tsx
 import React, { useEffect, useMemo, useState } from "react";
-import { listThreads, updateThread, getMessages, type Thread } from "../api";
+import { listThreads, updateThread, getMessages, type Thread } from "../lib/api";
 
 type Level = "frio" | "morno" | "quente";
 type LeadLevelFull = Level | "desconhecido";
