@@ -35,12 +35,14 @@ function byDueAsc(a: Task, b: Task) {
   return a.due_date.localeCompare(b.due_date);
 }
 
-type Filter = "open" | "today" | "all" | "done";
+type Filter = "all" | "open" | "today" | "overdue" | "done";
+type ViewMode = "list" | "calendar";
 
 export default function Tasks() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<Filter>("open");
+  const [view, setView] = useState<ViewMode>("list");
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
 
   useEffect(() => {
@@ -81,7 +83,10 @@ export default function Tasks() {
     let data = tasks;
     if (filter === "open") data = tasks.filter((t) => t.status === "open");
     if (filter === "done") data = tasks.filter((t) => t.status === "done");
-    if (filter === "today") data = tasks.filter((t) => t.status === "open" && classifyDue(t.due_date) === "today");
+    if (filter === "today")
+      data = tasks.filter((t) => t.status === "open" && classifyDue(t.due_date) === "today");
+    if (filter === "overdue")
+      data = tasks.filter((t) => t.status === "open" && classifyDue(t.due_date) === "overdue");
     return [...data].sort(byDueAsc);
   }, [tasks, filter]);
 
@@ -228,6 +233,204 @@ export default function Tasks() {
       <span className="chip" style={style} title={text}>
         {text}
       </span>
+    );
+  }
+
+  const tasksWithDue = useMemo(
+    () => filtered.filter((t) => t.due_date),
+    [filtered]
+  );
+
+  type CalendarCell = { date: Date; iso: string; isCurrentMonth: boolean };
+
+  function buildMonth(year: number, monthIndex: number): CalendarCell[] {
+    const first = new Date(year, monthIndex, 1);
+    const startDay = first.getDay();
+    const cells: CalendarCell[] = [];
+    const start = new Date(year, monthIndex, 1 - startDay);
+    for (let i = 0; i < 42; i++) {
+      const d = new Date(start);
+      d.setDate(start.getDate() + i);
+      cells.push({
+        date: d,
+        iso: toISODate(d),
+        isCurrentMonth: d.getMonth() === monthIndex,
+      });
+    }
+    return cells;
+  }
+
+  function formatMonthYear(d: Date) {
+    return d.toLocaleDateString("pt-BR", { month: "long", year: "numeric" });
+  }
+
+  const [calendarRefDate, setCalendarRefDate] = useState(new Date());
+  const calendarCells = useMemo(
+    () => buildMonth(calendarRefDate.getFullYear(), calendarRefDate.getMonth()),
+    [calendarRefDate]
+  );
+
+  const tasksByDay = useMemo(() => {
+    const map: Record<string, Task[]> = {};
+    tasksWithDue.forEach((t) => {
+      if (!t.due_date) return;
+      const iso = t.due_date.slice(0, 10);
+      if (!map[iso]) map[iso] = [];
+      map[iso].push(t);
+    });
+    Object.values(map).forEach((list) => list.sort(byDueAsc));
+    return map;
+  }, [tasksWithDue]);
+
+  function CalendarView() {
+    const today = new Date();
+    return (
+      <div style={{ marginTop: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <button
+              type="button"
+              className="btn soft"
+              onClick={() =>
+                setCalendarRefDate((d) => new Date(d.getFullYear(), d.getMonth() - 1, 1))
+              }
+              style={{ padding: "4px 8px" }}
+            >
+              ←
+            </button>
+            <strong style={{ fontSize: 14 }}>{formatMonthYear(calendarRefDate)}</strong>
+            <button
+              type="button"
+              className="btn soft"
+              onClick={() =>
+                setCalendarRefDate((d) => new Date(d.getFullYear(), d.getMonth() + 1, 1))
+              }
+              style={{ padding: "4px 8px" }}
+            >
+              →
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn soft"
+            onClick={() => setCalendarRefDate(new Date())}
+            style={{ padding: "4px 10px", fontSize: 12 }}
+          >
+            Hoje
+          </button>
+        </div>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(7, 1fr)",
+            gap: 4,
+            fontSize: 11,
+            marginBottom: 4,
+            color: "var(--muted)",
+          }}
+        >
+          {["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"].map((d) => (
+            <div key={d} style={{ textAlign: "center" }}>
+              {d}
+            </div>
+          ))}
+        </div>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(7, minmax(0, 1fr))",
+            gap: 4,
+          }}
+        >
+          {calendarCells.map((cell) => {
+            const key = cell.iso;
+            const dayTasks = tasksByDay[key] || [];
+            const isToday = isSameDay(cell.date, today);
+            return (
+              <div
+                key={key}
+                style={{
+                  minHeight: 80,
+                  borderRadius: 8,
+                  border: "1px solid var(--border)",
+                  background: cell.isCurrentMonth ? "var(--panel)" : "var(--soft)",
+                  padding: 6,
+                  boxSizing: "border-box",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    marginBottom: 4,
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 500,
+                      color: isToday ? "var(--primary-color)" : "var(--text)",
+                    }}
+                  >
+                    {cell.date.getDate()}
+                  </span>
+                  {isToday && (
+                    <span
+                      style={{
+                        fontSize: 10,
+                        padding: "2px 6px",
+                        borderRadius: 999,
+                        background: "var(--primary-soft)",
+                        color: "var(--primary-color)",
+                      }}
+                    >
+                      Hoje
+                    </span>
+                  )}
+                </div>
+                {dayTasks.length === 0 ? (
+                  <div style={{ fontSize: 11, color: "var(--muted)" }}>Sem tarefas.</div>
+                ) : (
+                  <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 4 }}>
+                    {dayTasks.slice(0, 3).map((t) => (
+                      <li
+                        key={t.id}
+                        style={{
+                          fontSize: 11,
+                          padding: "3px 4px",
+                          borderRadius: 4,
+                          background:
+                            t.status === "done" ? "var(--soft)" : "var(--accent-soft, #e0f2fe)",
+                          textDecoration: t.status === "done" ? "line-through" : "none",
+                          cursor: "pointer",
+                        }}
+                        title={t.title}
+                        onClick={() => {
+                          setView("list");
+                          setFilter("all");
+                        }}
+                      >
+                        {t.title}
+                      </li>
+                    ))}
+                    {dayTasks.length > 3 && (
+                      <li style={{ fontSize: 10, color: "var(--muted)" }}>
+                        +{dayTasks.length - 3} tarefa(s)
+                      </li>
+                    )}
+                  </ul>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {tasksWithDue.length === 0 && (
+          <p style={{ marginTop: 12, fontSize: 13, color: "var(--muted)" }}>
+            Nenhuma tarefa com prazo neste período.
+          </p>
+        )}
+      </div>
     );
   }
 
@@ -394,9 +597,28 @@ export default function Tasks() {
           marginTop: isMobile ? 4 : 0,
         }}>
           <FilterPill v="open" label="Abertas" />
-          <FilterPill v="today" label="Hoje" />
+          <FilterPill v="today" label="Prazo hoje" />
+          <FilterPill v="overdue" label="Atrasadas" />
           <FilterPill v="all" label="Todas" />
           <FilterPill v="done" label="Concluídas" />
+        </div>
+        <div style={{ marginLeft: isMobile ? 0 : 8, display: "flex", gap: 4 }}>
+          <button
+            type="button"
+            className={view === "list" ? "btn" : "btn soft"}
+            onClick={() => setView("list")}
+            style={{ padding: isMobile ? "4px 8px" : "4px 10px", fontSize: 12 }}
+          >
+            Lista
+          </button>
+          <button
+            type="button"
+            className={view === "calendar" ? "btn" : "btn soft"}
+            onClick={() => setView("calendar")}
+            style={{ padding: isMobile ? "4px 8px" : "4px 10px", fontSize: 12 }}
+          >
+            Calendário
+          </button>
         </div>
       </div>
 
@@ -479,7 +701,6 @@ export default function Tasks() {
           gridAutoRows: `minmax(${isMobile ? TASK_ITEM_MIN_H - 20 : TASK_ITEM_MIN_H}px, auto)`,
         }}
       >
-        {loading && <div className="small">Carregando…</div>}
         {feedback && (
           <div
             role="alert"
@@ -495,7 +716,9 @@ export default function Tasks() {
             {feedback.message}
           </div>
         )}
-        {!loading && filtered.length === 0 && (
+        {view === "calendar" ? (
+          <CalendarView />
+        ) : !loading && filtered.length === 0 ? (
           <div className="card" style={{ padding: 20, textAlign: "center", color: "var(--muted)" }}>
             <div style={{ fontWeight: 600, marginBottom: 6, color: "var(--text)" }}>
               {filter === "all" ? "Nenhuma tarefa ainda." : "Nada neste filtro"}
@@ -506,8 +729,9 @@ export default function Tasks() {
                 : "Altere o filtro ou crie uma nova tarefa."}
             </div>
           </div>
+        ) : (
+          !loading && filtered.map((t) => <TaskItem key={t.id} t={t} />)
         )}
-        {!loading && filtered.map((t) => <TaskItem key={t.id} t={t} />)}
       </div>
     </div>
   );

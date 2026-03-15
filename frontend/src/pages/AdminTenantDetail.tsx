@@ -37,6 +37,7 @@ import {
   type TenantSetupStatus,
   type TenantGoLiveCheck,
 } from "../lib/api";
+import { HelpTooltip } from "../components/HelpTooltip";
 
 const FEATURE_ORDER: Array<{ key: string; label: string }> = [
   { key: "chat", label: "Chat" },
@@ -710,15 +711,17 @@ export default function AdminTenantDetailPage() {
       )}
 
       <section id="section-users" style={{ marginBottom: 28, padding: "16px 0", borderBottom: "1px solid var(--border)" }}>
-        <h2 style={{ margin: "0 0 4px", fontSize: 13, fontWeight: 600, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>Usuários e convites</h2>
-        <p style={{ margin: "0 0 12px", fontSize: 14 }}>Convidar por e-mail ou criar usuário direto.</p>
+        <h2 style={{ margin: "0 0 4px", fontSize: 13, fontWeight: 600, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.05em" }}>Usuários do workspace e convites</h2>
+        <p style={{ margin: "0 0 8px", fontSize: 14, color: "var(--muted)" }}>
+          <strong>Usuários do workspace</strong> são pessoas que já têm acesso. <strong>Convites enviados</strong> são links pendentes ou históricos de acesso.
+        </p>
         {tenant?.usage_vs_limits?.internal_users && tenant.usage_vs_limits.internal_users.limit > 0 && (
           <p style={{ margin: "0 0 12px", fontSize: 13, color: "var(--muted)" }}>
             Você está usando <strong>{Math.round(tenant.usage_vs_limits.internal_users.used)} de {Math.round(tenant.usage_vs_limits.internal_users.limit)}</strong> usuários do plano.
           </p>
         )}
         <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 20, maxWidth: 400, padding: "12px 0", borderBottom: "1px solid var(--border)" }}>
-          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--muted)" }}>Convidar por e-mail</span>
+          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--muted)" }}>Convites enviados por e-mail</span>
           <label style={{ fontSize: 13 }}>
             E-mail do convidado
             <input
@@ -730,14 +733,14 @@ export default function AdminTenantDetailPage() {
             />
           </label>
           <label style={{ fontSize: 13 }}>
-            Papel
+            Perfil
             <select
               value={inviteRole}
               onChange={(e) => setInviteRole(e.target.value as "member" | "tenant_admin")}
               style={{ marginLeft: 8, padding: "6px 10px", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }}
             >
-              <option value="member">member</option>
-              <option value="tenant_admin">tenant_admin</option>
+              <option value="member">Membro</option>
+              <option value="tenant_admin">Administrador do workspace</option>
             </select>
           </label>
           <button type="button" className="btn soft" onClick={handleSendInvite} disabled={sendingInvite} style={{ alignSelf: "flex-start", padding: "8px 16px" }}>
@@ -748,7 +751,7 @@ export default function AdminTenantDetailPage() {
         <div id="section-invites" style={{ marginBottom: 24 }}>
           <h3 style={{ fontSize: 14, fontWeight: 600, margin: "0 0 10px", color: "var(--muted)" }}>Convites enviados</h3>
           {tenantInvites.length === 0 ? (
-            <p style={{ fontSize: 13, color: "var(--muted)", margin: 0 }}>Nenhum convite ainda.</p>
+            <p style={{ fontSize: 13, color: "var(--muted)", margin: 0 }}>Nenhum convite enviado ainda.</p>
           ) : (
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
@@ -926,6 +929,11 @@ export default function AdminTenantDetailPage() {
             Você está usando <strong>{Math.round(tenant.usage_vs_limits.agents.used)} de {Math.round(tenant.usage_vs_limits.agents.limit)}</strong> agents do plano.
           </p>
         )}
+        {planData?.plan?.key && planData.plan.key !== "enterprise" && (
+          <p style={{ margin: "0 0 12px", fontSize: 13, color: "var(--muted)" }}>
+            Seu plano atual permite até <strong>1 agent ativo</strong>. Para operar com múltiplos agents no mesmo workspace, faça upgrade para o plano <strong>Enterprise</strong>.
+          </p>
+        )}
         {!agentsLoading && tenantAgents.length > 0 && (
           <p style={{ margin: "0 0 12px", fontSize: 12, color: "var(--muted)" }}>
             {tenantAgents.filter((a) => a.is_active).length} ativo(s), {tenantAgents.filter((a) => !a.is_active).length} inativo(s).
@@ -947,9 +955,9 @@ export default function AdminTenantDetailPage() {
                 <tr style={{ borderBottom: "1px solid var(--border)", textAlign: "left" }}>
                   <th style={{ padding: "8px 10px" }}>Nome</th>
                   <th style={{ padding: "8px 10px" }}>Slug</th>
-                  <th style={{ padding: "8px 10px" }}>Provider</th>
-                  <th style={{ padding: "8px 10px" }}>Phone / Instance</th>
-                  <th style={{ padding: "8px 10px" }}>Owner</th>
+                  <th style={{ padding: "8px 10px" }}>Canal / Provedor</th>
+                  <th style={{ padding: "8px 10px" }}>Número do WhatsApp / Instance</th>
+                  <th style={{ padding: "8px 10px" }}>Responsável</th>
                   <th style={{ padding: "8px 10px" }}>Status</th>
                   <th style={{ padding: "8px 10px" }}>Ações</th>
                 </tr>

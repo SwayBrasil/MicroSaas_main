@@ -39,6 +39,13 @@ export default function NotificationsPage() {
     return "var(--primary-soft)";
   };
 
+  const levelLabel = (level: string) => {
+    if (level === "critical") return "Crítico";
+    if (level === "warning") return "Atenção";
+    if (level === "info") return "Informativo";
+    return level;
+  };
+
   if (loading) {
     return <div className="internal-page"><p style={{ color: "var(--muted)" }}>Carregando...</p></div>;
   }
@@ -50,7 +57,7 @@ export default function NotificationsPage() {
       </div>
       <h1 className="internal-page-title">Notificações</h1>
       <p className="internal-page-subtitle" style={{ marginBottom: 24 }}>
-        Alertas operacionais do seu tenant.
+        Alertas operacionais do seu workspace (limites, falhas de envio, avisos importantes).
       </p>
 
       {error && (
@@ -60,10 +67,15 @@ export default function NotificationsPage() {
       )}
 
       {list.length === 0 ? (
-        <p style={{ color: "var(--muted)" }}>Nenhuma notificação por enquanto.</p>
+        <p style={{ color: "var(--muted)" }}>
+          Nenhuma notificação por enquanto. Quando houver alertas ou eventos importantes, eles aparecerão aqui.
+        </p>
       ) : (
         <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 12 }}>
-          {list.map((n) => (
+          {list
+            .slice()
+            .sort((a, b) => Number(a.read) - Number(b.read))
+            .map((n) => (
             <li
               key={n.id}
               style={{
@@ -77,7 +89,12 @@ export default function NotificationsPage() {
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                 <div>
-                  <span style={{ fontSize: 12, textTransform: "uppercase", opacity: 0.9 }}>{n.level}</span>
+                  <span style={{ fontSize: 11, textTransform: "uppercase", opacity: 0.9 }}>
+                    <strong>{levelLabel(n.level)}</strong>
+                    {!n.read && (
+                      <span style={{ marginLeft: 6, fontSize: 10, color: "var(--warning, #b45309)" }}>· Não lida</span>
+                    )}
+                  </span>
                   <h3 style={{ margin: "4px 0 6px", fontSize: 15, fontWeight: 600 }}>{n.title}</h3>
                   <p style={{ margin: 0, fontSize: 14, color: "var(--text)", whiteSpace: "pre-wrap" }}>{n.message}</p>
                   <p style={{ margin: "8px 0 0", fontSize: 12, color: "var(--muted)" }}>{formatDate(n.created_at)}</p>

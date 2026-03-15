@@ -8,6 +8,7 @@ import {
   type TenantCreateBody,
   type PlanListItem,
 } from "../lib/api";
+import { HelpTooltip } from "../components/HelpTooltip";
 
 export default function AdminTenantsPage() {
   const [tenants, setTenants] = useState<TenantAdminListItem[]>([]);
@@ -140,9 +141,9 @@ export default function AdminTenantsPage() {
       <div className="internal-page-header">
         <Link to="/profile">← Minha conta</Link>
       </div>
-      <h1 className="internal-page-title">Tenants</h1>
+      <h1 className="internal-page-title">Workspaces (tenants)</h1>
       <p className="internal-page-subtitle" style={{ marginBottom: 20 }}>
-        Selecione um tenant para editar as features (módulos habilitados).
+        Selecione um workspace para editar módulos, plano e configurações de operação.
       </p>
       <div style={{ marginBottom: 16, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
         <button type="button" className="btn primary" onClick={openCreateModal} disabled={creating}>
@@ -185,7 +186,7 @@ export default function AdminTenantsPage() {
             )}
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <label>
-                <span style={{ display: "block", marginBottom: 4, fontSize: 14 }}>Nome</span>
+                <span style={{ display: "block", marginBottom: 4, fontSize: 14 }}>Nome do workspace</span>
                 <input
                   type="text"
                   value={createName}
@@ -195,7 +196,10 @@ export default function AdminTenantsPage() {
                 />
               </label>
               <label>
-                <span style={{ display: "block", marginBottom: 4, fontSize: 14 }}>Slug</span>
+                <span style={{ display: "block", marginBottom: 4, fontSize: 14 }}>
+                  Slug{" "}
+                  <HelpTooltip text="Identificador único do workspace. Usado internamente e em URLs. Use apenas letras minúsculas, números e hífen." />
+                </span>
                 <input
                   type="text"
                   value={createSlug}

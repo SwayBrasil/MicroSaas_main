@@ -8,6 +8,7 @@ import {
   testTenantEmail,
   type TenantSettingsResponse,
 } from "../lib/api";
+import { HelpTooltip } from "../components/HelpTooltip";
 
 export default function SettingsPage() {
   const { is_tenant_admin, is_platform_admin, refreshMe } = useAuth();
@@ -119,40 +120,66 @@ export default function SettingsPage() {
       {success && <p style={{ color: "var(--primary-color)", marginBottom: 16 }}>Salvo com sucesso.</p>}
 
       <section style={{ marginBottom: 24 }}>
-        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Branding</h2>
+        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Configurações de branding</h2>
         <p className="small" style={{ color: "var(--muted)", marginBottom: 12 }}>
           Nome da marca, logo e cores são usados no título da página, no header e no tema. As alterações aparecem ao salvar (sem recarregar).
         </p>
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <label style={{ fontSize: 13 }}>Nome da marca
+          <label style={{ fontSize: 13 }}>
+            Nome da marca{" "}
+            <HelpTooltip text="Nome que aparece no cabeçalho e em partes da interface. Use o nome pelo qual o cliente conhece sua empresa." />
             <input value={form.brand_name ?? ""} onChange={(e) => setForm({ ...form, brand_name: e.target.value })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
           </label>
-          <label style={{ fontSize: 13 }}>URL do logo
+          <label style={{ fontSize: 13 }}>
+            URL do logo{" "}
+            <HelpTooltip text="Endereço da imagem do logo (https://...). Use uma imagem leve para carregar rápido." />
             <input value={form.brand_logo_url ?? ""} onChange={(e) => setForm({ ...form, brand_logo_url: e.target.value })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
           </label>
-          <label style={{ fontSize: 13 }}>Cor primária
+          <label style={{ fontSize: 13 }}>
+            Cor principal{" "}
+            <HelpTooltip text="Cor usada em botões, destaques e elementos principais da interface. Ex.: #6366f1." />
             <input value={form.primary_color ?? ""} onChange={(e) => setForm({ ...form, primary_color: e.target.value })} placeholder="#6366f1" style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
           </label>
-          <label style={{ fontSize: 13 }}>Cor secundária
+          <label style={{ fontSize: 13 }}>
+            Cor secundária{" "}
+            <HelpTooltip text="Cor complementar usada em detalhes da interface. Opcional." />
             <input value={form.secondary_color ?? ""} onChange={(e) => setForm({ ...form, secondary_color: e.target.value })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
           </label>
         </div>
       </section>
 
       <section style={{ marginBottom: 24 }}>
-        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>SMTP</h2>
+        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Configurações de e-mail (SMTP)</h2>
         <p className="small" style={{ color: "var(--muted)", marginBottom: 12 }}>
           Usado para envio de convites por e-mail e notificações. Configure e teste antes de convidar usuários.
         </p>
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <label style={{ fontSize: 13 }}>Host <input value={form.smtp_host ?? ""} onChange={(e) => setForm({ ...form, smtp_host: e.target.value })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
-          <label style={{ fontSize: 13 }}>Porta <input type="number" value={form.smtp_port ?? 587} onChange={(e) => setForm({ ...form, smtp_port: parseInt(e.target.value, 10) || undefined })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
-          <label style={{ fontSize: 13 }}>Usuário <input value={form.smtp_user ?? ""} onChange={(e) => setForm({ ...form, smtp_user: e.target.value })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
-          <label style={{ fontSize: 13 }}>Senha (deixe em branco para manter) <input type="password" value={form.smtp_password ?? ""} onChange={(e) => setForm({ ...form, smtp_password: e.target.value })} placeholder="••••••••" style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
-          <label style={{ fontSize: 13 }}>From <input value={form.smtp_from ?? ""} onChange={(e) => setForm({ ...form, smtp_from: e.target.value })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
+          <label style={{ fontSize: 13 }}>
+            Servidor SMTP{" "}
+            <HelpTooltip text="Endereço do servidor de e-mail usado para enviar convites e notificações." />
+            <input value={form.smtp_host ?? ""} onChange={(e) => setForm({ ...form, smtp_host: e.target.value })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
+          </label>
+          <label style={{ fontSize: 13 }}>
+            Porta
+            <input type="number" value={form.smtp_port ?? 587} onChange={(e) => setForm({ ...form, smtp_port: parseInt(e.target.value, 10) || undefined })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
+          </label>
+          <label style={{ fontSize: 13 }}>
+            Usuário
+            <input value={form.smtp_user ?? ""} onChange={(e) => setForm({ ...form, smtp_user: e.target.value })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
+          </label>
+          <label style={{ fontSize: 13 }}>
+            Senha (deixe em branco para manter)
+            <input type="password" value={form.smtp_password ?? ""} onChange={(e) => setForm({ ...form, smtp_password: e.target.value })} placeholder="••••••••" style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
+          </label>
+          <label style={{ fontSize: 13 }}>
+            E-mail remetente{" "}
+            <HelpTooltip text="Endereço que aparecerá como remetente nos e-mails enviados pela plataforma." />
+            <input value={form.smtp_from ?? ""} onChange={(e) => setForm({ ...form, smtp_from: e.target.value })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
+          </label>
           <label style={{ fontSize: 13, display: "flex", alignItems: "center", gap: 8 }}>
             <input type="checkbox" checked={form.smtp_enabled ?? false} onChange={(e) => setForm({ ...form, smtp_enabled: e.target.checked })} />
-            SMTP habilitado
+            SMTP habilitado{" "}
+            <span style={{ fontSize: 11, color: "var(--muted)" }}>(permite envio de convites e e-mails do workspace)</span>
           </label>
           <button type="button" className="btn soft" onClick={handleTestEmail} disabled={testingEmail} style={{ alignSelf: "flex-start" }}>{testingEmail ? "Enviando…" : "Testar envio de e-mail"}</button>
           {testEmailResult === "success" && <span style={{ fontSize: 13, color: "var(--primary-color)" }}>E-mail de teste enviado. Verifique a caixa de entrada.</span>}
@@ -160,7 +187,7 @@ export default function SettingsPage() {
       </section>
 
       <section style={{ marginBottom: 24 }}>
-        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Operacional</h2>
+        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Preferências operacionais</h2>
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <label style={{ fontSize: 13 }}>Fuso horário <input value={form.timezone ?? ""} onChange={(e) => setForm({ ...form, timezone: e.target.value })} placeholder="America/Sao_Paulo" style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
           <label style={{ fontSize: 13 }}>Idioma <input value={form.language ?? ""} onChange={(e) => setForm({ ...form, language: e.target.value })} placeholder="pt" style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
@@ -172,11 +199,22 @@ export default function SettingsPage() {
       </section>
 
       <section style={{ marginBottom: 24 }}>
-        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Agente</h2>
+        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Configurações do agente</h2>
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <label style={{ fontSize: 13 }}>Prompt padrão <textarea value={form.default_agent_prompt ?? ""} onChange={(e) => setForm({ ...form, default_agent_prompt: e.target.value })} rows={3} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
-          <label style={{ fontSize: 13 }}>Estilo de resposta <input value={form.agent_response_style ?? ""} onChange={(e) => setForm({ ...form, agent_response_style: e.target.value })} placeholder="ex.: formal, amigável" style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
-          <label style={{ fontSize: 13 }}>Temperatura (0-100) <input type="number" min={0} max={100} value={form.agent_temperature ?? ""} onChange={(e) => setForm({ ...form, agent_temperature: e.target.value ? parseInt(e.target.value, 10) : undefined })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} /></label>
+          <label style={{ fontSize: 13 }}>
+            Instruções padrão do agente{" "}
+            <HelpTooltip text="Texto que orienta o comportamento do agente em todas as conversas deste workspace." />
+            <textarea value={form.default_agent_prompt ?? ""} onChange={(e) => setForm({ ...form, default_agent_prompt: e.target.value })} rows={3} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
+          </label>
+          <label style={{ fontSize: 13 }}>
+            Estilo de resposta
+            <input value={form.agent_response_style ?? ""} onChange={(e) => setForm({ ...form, agent_response_style: e.target.value })} placeholder="ex.: formal, amigável" style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
+          </label>
+          <label style={{ fontSize: 13 }}>
+            Criatividade das respostas (0–100){" "}
+            <HelpTooltip text="Quanto maior o valor, mais livres e variadas as respostas do agente. Valores baixos deixam o agente mais direto." />
+            <input type="number" min={0} max={100} value={form.agent_temperature ?? ""} onChange={(e) => setForm({ ...form, agent_temperature: e.target.value ? parseInt(e.target.value, 10) : undefined })} style={{ display: "block", marginTop: 4, padding: 8, width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--border)", background: "var(--panel)", color: "var(--text)" }} />
+          </label>
         </div>
       </section>
 

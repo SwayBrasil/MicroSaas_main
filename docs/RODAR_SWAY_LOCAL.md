@@ -115,6 +115,19 @@ source .venv/bin/activate
 python3 -m pytest tests/ -v --tb=short
 ```
 
+---
+
+## 7.1 Dados de demonstração
+
+Para popular o banco com tenants, usuários, conversas e métricas fictícias (ambiente de demo):
+
+```bash
+# Na raiz do projeto (com a API já iniciada ao menos uma vez, para criar planos e admin)
+PYTHONPATH=api python3 api/scripts/seed_demo_data.py
+```
+
+O script remove dados existentes (exceto usuário **platform_admin**), cria 4 tenants (Aurora Moda, Clínica Vida+, AutoPrime, Demo), usuários, agents, conversas, mensagens, tasks, convites e audit log. Credenciais dos usuários de demo: **Demo123** (ex.: admin@auroramoda.com, admin@clinicavida.com, admin@autoprime.com, admin@demo.com).
+
 A suíte inclui testes de auth, tenants, agents, convites, tasks, dashboard, billing, auditoria e outros fluxos críticos.
 
 ---

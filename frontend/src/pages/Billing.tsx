@@ -169,7 +169,7 @@ export default function BillingPage() {
       </section>
 
       <section style={{ marginBottom: 24, padding: 16, borderRadius: 12, background: "var(--panel)", border: "1px solid var(--border)" }}>
-        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Plano atual</h2>
+        <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: 12 }}>Plano e assinatura</h2>
         <p style={{ margin: 0, fontSize: 15 }}>
           <strong>{plan?.name ?? "—"}</strong> ({plan?.key ?? "—"})
         </p>
@@ -181,6 +181,29 @@ export default function BillingPage() {
           <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--muted)" }}>
             Período atual até: {formatDate(billing.current_period_end)}
           </p>
+        )}
+        {plan?.key && (
+          <div style={{ marginTop: 12, fontSize: 13, color: "var(--muted)" }}>
+            <div style={{ marginBottom: 4, fontWeight: 600 }}>O que este plano permite</div>
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {limits?.max_agents != null && (
+                <li>
+                  {plan.key === "enterprise"
+                    ? "Múltiplos agents ativos, ideal para operação em escala."
+                    : "Até 1 agent ativo neste workspace."}
+                </li>
+              )}
+              {limits?.max_internal_users != null && (
+                <li>Até {limits.max_internal_users} usuários internos com acesso ao workspace.</li>
+              )}
+              {limits?.max_contacts != null && (
+                <li>Até {limits.max_contacts} contatos cadastrados.</li>
+              )}
+              {limits?.max_messages_month != null && (
+                <li>Até {limits.max_messages_month} mensagens por mês.</li>
+              )}
+            </ul>
+          </div>
         )}
       </section>
 

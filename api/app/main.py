@@ -112,10 +112,8 @@ HUMAN_AUTO_RESUME_USER_WAIT_MINUTES = int(os.getenv("HUMAN_AUTO_RESUME_USER_WAIT
 
 # Mensagem de apresentação enviada na primeira interação do dia (cliente pediu texto fixo)
 WELCOME_MESSAGE_FIRST_DAY = (
-    "Oi! Seja bem-vindo(a) ao atendimento virtual da Thata Mimos Personalizados!\n\n"
-    "Me conta rapidinho o que você precisa hoje — agendas, cadernos, planners, caixas "
-    "cartonadas, caderneta de vacina, fichários ou velas artesanais? Ou é para falar de "
-    "algum pedido já feito?"
+    "Oi! Seja bem-vindo(a) ao atendimento.\n\n"
+    "Como posso te ajudar hoje?"
 )
 
 # Catálogo global (fallback quando agent.settings não define catalog_config)
@@ -869,8 +867,12 @@ DEFAULT_PLANS_SPEC = [
             ("takeover", False), ("stats", False), ("tasks", False), ("kanban", False),
         ],
         "limits": [
-            ("max_agents", 1), ("max_internal_users", 1),
-            ("max_threads_month", 500), ("max_messages_month", 2000), ("max_contacts", 500),
+            # Regra comercial: planos não-enterprise permitem 1 agent
+            ("max_agents", 1),
+            ("max_internal_users", 1),
+            ("max_threads_month", 500),
+            ("max_messages_month", 2000),
+            ("max_contacts", 500),
         ],
     },
     {
@@ -882,8 +884,12 @@ DEFAULT_PLANS_SPEC = [
             ("takeover", True), ("stats", True), ("tasks", True), ("kanban", False),
         ],
         "limits": [
-            ("max_agents", 3), ("max_internal_users", 5),
-            ("max_threads_month", 5000), ("max_messages_month", 20000), ("max_contacts", 5000),
+            # Pro também limitado a 1 agent; Enterprise libera múltiplos
+            ("max_agents", 1),
+            ("max_internal_users", 5),
+            ("max_threads_month", 5000),
+            ("max_messages_month", 20000),
+            ("max_contacts", 5000),
         ],
     },
     {
